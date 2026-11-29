@@ -133,12 +133,15 @@ def test_maybe_log_stats_rate_limits_failed_trim(tmp_path: Path) -> None:
     cache.trim = failing_trim  # type: ignore[method-assign]
 
     async def exercise() -> None:
+        assert cache.should_run_maintenance()
         await cache.maybe_log_stats()
         assert trim_calls == 1
         assert cache._last_log == 0.0
         assert cache._last_maintenance_attempt > 0.0
+        assert not cache.should_run_maintenance()
 
         await cache.maybe_log_stats()
         assert trim_calls == 1
+        assert cache.should_run_maintenance(now=cache._last_maintenance_attempt + 30.0)
 
     trio.run(exercise)

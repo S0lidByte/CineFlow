@@ -2965,12 +2965,16 @@ class Cache:
 
         return s
 
-    async def maybe_log_stats(self) -> None:
-        now = time.time()
+    def should_run_maintenance(self, now: float | None = None) -> bool:
+        """Return True when the 30-second maintenance/trim cooldown has elapsed."""
+        current = time.time() if now is None else now
         last_maintenance_ts = max(
             self._last_log, getattr(self, "_last_maintenance_attempt", 0.0)
         )
-        if now - last_maintenance_ts < 30:  # maintain/log at most every 30s
+        return current - last_maintenance_ts >= 30
+
+    async def maybe_log_stats(self) -> None:
+        if not self.should_run_maintenance():  # maintain/log at most every 30s
             return
 
         # Do not make ordinary FUSE reads wait for periodic eviction or stats.
@@ -2983,10 +2987,7 @@ class Cache:
 
         try:
             # A prior caller may have completed while this task was scheduled.
-            last_maintenance_ts = max(
-                self._last_log, getattr(self, "_last_maintenance_attempt", 0.0)
-            )
-            if time.time() - last_maintenance_ts < 30:
+            if not self.should_run_maintenance():
                 return
 
             # Rate-limit failed maintenance attempts separately so a failing
