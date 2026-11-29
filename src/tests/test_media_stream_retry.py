@@ -33,11 +33,13 @@ from program.services.filesystem.vfs.db import GetEntryByOriginalFilenameResult
 from program.services.streaming.cache import Cache, CacheConfig
 from program.services.streaming.chunker import ChunkCacheNotifier
 from program.services.streaming.exceptions import (
+    DebridServiceLinkUnavailable,
     DebridServiceUnableToConnectException,
     FatalMediaStreamException,
     RecoverableMediaStreamException,
 )
 from program.services.streaming.media_stream import MediaStream
+from program.services.streaming.recent_reads import Read
 
 
 @pytest.fixture(autouse=True)
@@ -343,5 +345,86 @@ def test_run_skips_ready_transient_ahead_chunks_without_reseeking(
             assert not stream._active_stream_connection.seek_required.value
 
             nursery.cancel_scope.cancel()
+
+    trio.run(exercise)
+
+
+def test_run_pre_reconnect_refresh_link_unavailable_publishes_stream_error(
+    tmp_path: Path,
+) -> None:
+    """DebridServiceLinkUnavailable during pre-reconnect _refresh_download_url() must not crash the nursery."""
+
+    async def exercise() -> None:
+        async with trio.open_nursery() as nursery:
+            stream = _make_runnable_stream(tmp_path, nursery)
+            start = stream.config.header_size
+            first_prefetch = stream.chunker.get_chunk_range(
+                position=start + stream.config.chunk_size
+            ).first_chunk
+            # Prime header chunk and register a body demand read at chunk 1 so
+            # the first connection serves chunk 1 and attempts prefetch of chunk 2.
+            await di[Cache].put(
+                cache_key=stream.file_metadata.original_filename,
+                start=start,
+                data=b"a" * stream.config.chunk_size,
+            )
+
+            async def failing_refresh(*_args, **_kwargs) -> bool:
+                raise DebridServiceLinkUnavailable(
+                    provider="realdebrid",
+                    link="https://cdn.example/a",
+                )
+
+            stream._refresh_download_url = failing_refresh  # type: ignore[method-assign]
+
+            async def empty_reader():
+                if False:
+                    yield b""
+
+            connections = 0
+
+            @asynccontextmanager
+            async def empty_prefetch_manage_connection(*, position: int):
+                nonlocal connections
+                connections += 1
+                yield SimpleNamespace(
+                    current_read_position=first_prefetch.start,
+                    seek_range=None,
+                    seek_required=trio_util.AsyncBool(False),
+                    pending_body=b"",
+                    reader=empty_reader(),
+                    response=SimpleNamespace(
+                        request=SimpleNamespace(url=stream.target_url.value),
+                        is_closed=False,
+                    ),
+                )
+
+            stream.manage_connection = empty_prefetch_manage_connection  # type: ignore[method-assign]
+
+            # Mark consumer_end just before first_prefetch so run() immediately
+            # attempts prefetch on first_prefetch, gets empty bytes -> sets
+            # needs_url_refresh = True, exits manage_connection() cleanly, and
+            # calls _refresh_download_url() at the top of the next iteration.
+            chunk1_range = stream.chunker.get_chunk_range(
+                position=start, size=stream.config.chunk_size
+            )
+            chunk1_range.first_chunk.is_cached.value = True
+            stream.recent_reads.current_read.value = Read(
+                chunk_range=chunk1_range,
+                read_type="body_read",
+            )
+            stream._consumer_end = first_prefetch.start - 1
+
+            with trio.fail_after(3):
+                await nursery.start(stream.run, first_prefetch.start)
+
+            # Give the stream task a moment to process the prefetch EOF + refresh failure.
+            for _ in range(50):
+                if stream._stream_error.value is not None:
+                    break
+                await trio.sleep(0.01)
+
+            assert connections == 1
+            assert isinstance(stream._stream_error.value, DebridServiceLinkUnavailable)
 
     trio.run(exercise)

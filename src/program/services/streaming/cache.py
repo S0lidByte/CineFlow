@@ -371,6 +371,7 @@ class Cache:
         self._ensured_dirs: set[Path] = set()
         self._metrics = Metrics(prom_enabled=cfg.metrics_enabled)
         self._last_log = 0.0  # Initialize last log timestamp
+        self._last_maintenance_attempt = 0.0  # Rate-limits both ok and failed trims
         # FUSE reads may arrive concurrently at the 30-second maintenance
         # boundary. Only one may trim and collect metrics; the rest must keep
         # serving reads rather than queueing behind eviction I/O.
@@ -2966,7 +2967,10 @@ class Cache:
 
     async def maybe_log_stats(self) -> None:
         now = time.time()
-        if now - self._last_log < 30:  # maintain/log at most every 30s
+        last_maintenance_ts = max(
+            self._last_log, getattr(self, "_last_maintenance_attempt", 0.0)
+        )
+        if now - last_maintenance_ts < 30:  # maintain/log at most every 30s
             return
 
         # Do not make ordinary FUSE reads wait for periodic eviction or stats.
@@ -2979,8 +2983,16 @@ class Cache:
 
         try:
             # A prior caller may have completed while this task was scheduled.
-            if time.time() - self._last_log < 30:
+            last_maintenance_ts = max(
+                self._last_log, getattr(self, "_last_maintenance_attempt", 0.0)
+            )
+            if time.time() - last_maintenance_ts < 30:
                 return
+
+            # Rate-limit failed maintenance attempts separately so a failing
+            # trim() (e.g. transient OSError) waits for the 30s cadence instead of
+            # retrying on every subsequent VFS read; keep _last_log tied to success.
+            self._last_maintenance_attempt = time.time()
 
             # Proactive safe trim runs even when cache_metrics is disabled so LRU/TTL
             # caps remain enforced during reads; telemetry logging remains gated below.

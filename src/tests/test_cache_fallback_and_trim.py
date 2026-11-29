@@ -112,3 +112,33 @@ def test_maybe_log_stats_still_trims_when_metrics_disabled(tmp_path: Path) -> No
         assert trim_calls == 1
 
     trio.run(exercise)
+
+
+def test_maybe_log_stats_rate_limits_failed_trim(tmp_path: Path) -> None:
+    """A failing trim() advances the maintenance cooldown so subsequent reads do not hammer trim()."""
+    cache = Cache(
+        cfg=CacheConfig(
+            cache_dir=tmp_path / "cache",
+            max_size_bytes=32 * 1024 * 1024,
+            metrics_enabled=False,
+        )
+    )
+    trim_calls = 0
+
+    async def failing_trim() -> None:
+        nonlocal trim_calls
+        trim_calls += 1
+        raise OSError("disk error during demotion")
+
+    cache.trim = failing_trim  # type: ignore[method-assign]
+
+    async def exercise() -> None:
+        await cache.maybe_log_stats()
+        assert trim_calls == 1
+        assert cache._last_log == 0.0
+        assert cache._last_maintenance_attempt > 0.0
+
+        await cache.maybe_log_stats()
+        assert trim_calls == 1
+
+    trio.run(exercise)

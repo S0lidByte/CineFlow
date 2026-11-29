@@ -2059,19 +2059,6 @@ class MediaStream:
                 )
 
                 while True:
-                    if (
-                        needs_url_refresh
-                        and not url_refresh_attempted
-                        and getattr(
-                            getattr(self, "file_metadata", None),
-                            "original_filename",
-                            None,
-                        )
-                    ):
-                        url_refresh_attempted = True
-                        await self._refresh_download_url()
-                        url_refresh_attempted = False
-                        needs_url_refresh = False
                     if not self._transport_generation_live(run_generation):
                         if self.is_killed.value:
                             break
@@ -2092,6 +2079,19 @@ class MediaStream:
                         0,
                     )
                     try:
+                        if (
+                            needs_url_refresh
+                            and not url_refresh_attempted
+                            and getattr(
+                                getattr(self, "file_metadata", None),
+                                "original_filename",
+                                None,
+                            )
+                        ):
+                            url_refresh_attempted = True
+                            await self._refresh_download_url()
+                            url_refresh_attempted = False
+                            needs_url_refresh = False
                         async with self.manage_connection(
                             position=position
                         ) as connection:
@@ -2960,7 +2960,26 @@ class MediaStream:
                         # loop forever on a dead debrid link.
                         if needs_url_refresh and not url_refresh_attempted:
                             url_refresh_attempted = True
-                            await self._refresh_download_url()
+                            try:
+                                await self._refresh_download_url()
+                            except DebridServiceLinkUnavailable as refresh_err:
+                                logger.exception(
+                                    self.build_log_message(
+                                        f"Fatal URL refresh failure from stream: {refresh_err}"
+                                    )
+                                )
+                                if hasattr(self, "_stream_error"):
+                                    self._stream_error.value = refresh_err
+                                if not has_started:
+                                    task_status.started()
+                                    has_started = True
+                                break
+                            except Exception as refresh_err:
+                                logger.warning(
+                                    self.build_log_message(
+                                        f"URL refresh during recovery failed: {refresh_err}"
+                                    )
+                                )
 
                         # Bug-A fix: if >= 16 MiB of healthy bytes were delivered since
                         # the last time attempt_count was reset, treat the error as fresh
