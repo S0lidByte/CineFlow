@@ -26,6 +26,13 @@
 
 * **stream:** time a bounded provider read by item ID without exposing the saved link or refreshing it, honoring forced environment DSN overrides when no settings file exists.
 
+## [1.52.12](https://github.com/S0lidByte/CineFlow/compare/v1.52.11...v1.52.12) (2026-11-29)
+
+
+### Bug Fixes
+
+* **stream:** harden retry budget reset, mid-stream 503 recovery, and cache trim/fallback ([#400](https://github.com/S0lidByte/CineFlow/issues/400)) ([f4bdaf1](https://github.com/S0lidByte/CineFlow/commit/f4bdaf131cc32aeeadf3391571055c0953b84d63))
+
 ## [1.52.11](https://github.com/S0lidByte/CineFlow/compare/v1.52.10...v1.52.11) (2026-11-28)
 
 
