@@ -1727,6 +1727,10 @@ class Cache:
                     lambda keys=keys: self._unlink_cache_files(keys, tiers=tiers)
                 )
 
+    def _invalidate_cached_disk_free_locked(self) -> None:
+        """Invalidate the TTL-cached warm free-space sample while caller holds ``_thread_lock``."""
+        self._disk_usage_cache = (0.0, 0)
+
     def _adjust_cached_disk_free_locked(self, delta_free_bytes: int) -> None:
         """Reconcile cached warm free-space estimate after local writes/reclaims.
 
@@ -2379,7 +2383,10 @@ class Cache:
                         if prev.tier == "hot":
                             self._hot_bytes = max(0, self._hot_bytes - prev.size)
                         else:
-                            self._adjust_cached_disk_free_locked(prev.size)
+                            # A probe miss does not prove the backing file was deleted (e.g. a
+                            # shorter chunk may still exist on disk), so force a fresh sample
+                            # rather than crediting prev.size.
+                            self._invalidate_cached_disk_free_locked()
                         self._total_bytes = max(0, self._total_bytes - prev.size)
                         lst_prev = self._by_path.get(cache_key)
                         if lst_prev:
@@ -2414,7 +2421,10 @@ class Cache:
                     if found_tier == "hot":
                         self._hot_bytes += sz
                     else:
-                        self._adjust_cached_disk_free_locked(-sz)
+                        # Reconstructing an index entry does not allocate new disk blocks;
+                        # invalidate rather than subtracting sz from a sample that may
+                        # already reflect the file.
+                        self._invalidate_cached_disk_free_locked()
                     if (
                         self._memory_chunks_max_bytes > 0
                         and sz <= self._memory_chunks_max_bytes

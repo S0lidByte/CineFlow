@@ -1124,11 +1124,17 @@ class MediaStream:
                 # the prefetch window; this prevents zero-waiter READY_TRANSIENT
                 # entries from poisoning has_pending() and get_prefetch_uncached().
                 await self._delivery_registry.expire_stale_transients()
-                if label != "Prefetch gap-fill":
-                    chunks = self.chunker.get_prefetch_uncached(
+                raw_chunks = (
+                    self.chunker.get_prefetch_uncached(
                         after_end=consumer_end,
                         count=window,
                     )
+                    if label != "Prefetch gap-fill"
+                    else chunks
+                )
+                chunks = OrderedSet(
+                    c for c in raw_chunks if not self._is_transient_ready(c.start)
+                )
                 if not chunks:
                     break
                 chunk = chunks[0]

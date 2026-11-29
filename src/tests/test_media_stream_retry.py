@@ -306,6 +306,42 @@ def test_run_skips_ready_transient_ahead_chunks_without_reseeking(
             assert first_prefetch not in filtered
             assert second_prefetch in filtered
 
+            # Exercise _run_opportunistic_prefetch() directly with consumer_end right
+            # before chunk B (`first_prefetch`) and connection tip already at chunk C
+            # (`second_prefetch`): rebuilding candidates via get_prefetch_uncached()
+            # must preserve the _is_transient_ready() filter so chunk B is skipped
+            # and never triggers a backward reconnect.
+            stream._consumer_end = first_prefetch.start - 1
+            stream._active_stream_connection = SimpleNamespace(
+                current_read_position=second_prefetch.start,
+                seek_required=trio_util.AsyncBool(False),
+            )
+            fetched_starts: list[int] = []
+
+            async def fake_process_chunks(
+                batch: OrderedSet,
+                *,
+                is_prefetch: bool = False,
+                prefetch_gen: int | None = None,
+            ) -> None:
+                assert is_prefetch
+                for chunk in batch:
+                    fetched_starts.append(chunk.start)
+                    chunk.is_cached.value = True
+                # Stop after verifying the first rebuilt selection.
+                stream.is_killed.value = True
+
+            ok = await stream._run_opportunistic_prefetch(
+                filtered,
+                fake_process_chunks,
+                label="Prefetch",
+                prefetch_gen=stream.adaptive_prefetch.current_generation,
+            )
+            assert ok is True
+            assert fetched_starts == [second_prefetch.start]
+            assert first_prefetch.start not in fetched_starts
+            assert not stream._active_stream_connection.seek_required.value
+
             nursery.cancel_scope.cancel()
 
     trio.run(exercise)

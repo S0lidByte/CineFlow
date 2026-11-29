@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -27,6 +28,11 @@ def test_get_fallback_miss_evicts_by_path_and_updates_totals(tmp_path: Path) -> 
         k = cache._key("movie.mkv", key_start)
         assert key_start in cache._by_path["movie.mkv"]
 
+        # Prime a fresh warm free-space sample; a probe miss must invalidate it
+        # rather than crediting prev.size (since a shorter chunk may still exist on disk).
+        with cache._thread_lock:
+            cache._disk_usage_cache = (time.monotonic(), 100 * 1024 * 1024)
+
         # Remove backing payload externally so fallback probe misses.
         cache._file_for(k, tier="warm").unlink(missing_ok=True)
         cache._evict_memory_chunk(k)
@@ -36,6 +42,8 @@ def test_get_fallback_miss_evicts_by_path_and_updates_totals(tmp_path: Path) -> 
         assert k not in cache._index
         assert "movie.mkv" not in cache._by_path
         assert cache.sync_size_snapshot() == (0, 0)
+        with cache._thread_lock:
+            assert cache._disk_usage_cache == (0.0, 0)
 
     trio.run(exercise)
 
@@ -61,6 +69,7 @@ def test_get_fallback_rebuild_populates_memory_chunk_and_by_path(
             cache._index.clear()
             cache._by_path.clear()
             cache._total_bytes = 0
+            cache._disk_usage_cache = (time.monotonic(), 70 * 1024 * 1024)
             cache._evict_memory_chunk_locked(k)
 
         got = await cache.get("movie.mkv", 0, 127)
@@ -69,6 +78,8 @@ def test_get_fallback_rebuild_populates_memory_chunk_and_by_path(
         assert cache._by_path["movie.mkv"] == [0]
         assert cache.sync_size_snapshot() == (len(payload), 1)
         assert k in cache._memory_chunks
+        with cache._thread_lock:
+            assert cache._disk_usage_cache == (0.0, 0)
 
     trio.run(exercise)
 
