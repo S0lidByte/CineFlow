@@ -371,6 +371,7 @@ class Cache:
         self._ensured_dirs: set[Path] = set()
         self._metrics = Metrics(prom_enabled=cfg.metrics_enabled)
         self._last_log = 0.0  # Initialize last log timestamp
+        self._last_maintenance_attempt = 0.0  # Rate-limits both ok and failed trims
         # FUSE reads may arrive concurrently at the 30-second maintenance
         # boundary. Only one may trim and collect metrics; the rest must keep
         # serving reads rather than queueing behind eviction I/O.
@@ -1727,6 +1728,10 @@ class Cache:
                     lambda keys=keys: self._unlink_cache_files(keys, tiers=tiers)
                 )
 
+    def _invalidate_cached_disk_free_locked(self) -> None:
+        """Invalidate the TTL-cached warm free-space sample while caller holds ``_thread_lock``."""
+        self._disk_usage_cache = (0.0, 0)
+
     def _adjust_cached_disk_free_locked(self, delta_free_bytes: int) -> None:
         """Reconcile cached warm free-space estimate after local writes/reclaims.
 
@@ -2371,36 +2376,61 @@ class Cache:
         if found_data is None:
             if timing is not None:
                 timing.path = "miss"
+            miss_key = self._key(cache_key, start)
             async with self.locks():
-                prev = self._index.pop(self._key(cache_key, start), None)
-                if prev and prev.tier == "hot":
-                    self._hot_bytes = max(0, self._hot_bytes - prev.size)
-                if prev:
-                    self._total_bytes = max(0, self._total_bytes - prev.size)
-                self._evict_memory_chunk(self._key(cache_key, start))
+                with self._thread_lock:
+                    prev = self._index.pop(miss_key, None)
+                    if prev:
+                        if prev.tier == "hot":
+                            self._hot_bytes = max(0, self._hot_bytes - prev.size)
+                        else:
+                            # A probe miss does not prove the backing file was deleted (e.g. a
+                            # shorter chunk may still exist on disk), so force a fresh sample
+                            # rather than crediting prev.size.
+                            self._invalidate_cached_disk_free_locked()
+                        self._total_bytes = max(0, self._total_bytes - prev.size)
+                        lst_prev = self._by_path.get(cache_key)
+                        if lst_prev:
+                            idx_prev = bisect_right(lst_prev, prev.start) - 1
+                            if idx_prev >= 0 and lst_prev[idx_prev] == prev.start:
+                                del lst_prev[idx_prev]
+                            if not lst_prev:
+                                self._by_path.pop(cache_key, None)
+                    self._evict_memory_chunk_locked(miss_key)
 
             self._metrics.record_miss()
             return b""
 
         # Rebuild index entry from discovered chunk
         async with self.locks():
-            if found_key not in self._index:
-                sz = len(found_data)
-                self._index[found_key] = CacheEntry(
-                    key=found_key,
-                    cache_key=cache_key,
-                    start=found_start,
-                    size=sz,
-                    mtime=time.time(),
-                    tier=found_tier,
-                )
-                lst = self._by_path.setdefault(cache_key, [])
-                if found_start not in lst:
-                    insort(lst, found_start)
-                self._total_bytes += sz
-                if found_tier == "hot":
-                    self._hot_bytes += sz
-                self._store_memory_chunk(found_key, found_data)
+            with self._thread_lock:
+                if found_key not in self._index:
+                    sz = len(found_data)
+                    self._index[found_key] = CacheEntry(
+                        key=found_key,
+                        cache_key=cache_key,
+                        start=found_start,
+                        size=sz,
+                        mtime=time.time(),
+                        tier=found_tier,
+                    )
+                    lst = self._by_path.setdefault(cache_key, [])
+                    idx_ins = bisect_right(lst, found_start)
+                    if idx_ins == 0 or lst[idx_ins - 1] != found_start:
+                        lst.insert(idx_ins, found_start)
+                    self._total_bytes += sz
+                    if found_tier == "hot":
+                        self._hot_bytes += sz
+                    else:
+                        # Reconstructing an index entry does not allocate new disk blocks;
+                        # invalidate rather than subtracting sz from a sample that may
+                        # already reflect the file.
+                        self._invalidate_cached_disk_free_locked()
+                    if (
+                        self._memory_chunks_max_bytes > 0
+                        and sz <= self._memory_chunks_max_bytes
+                    ):
+                        self._store_memory_chunk_locked(found_key, found_data)
 
         if stream_id is not None:
             self.acquire_lease(
@@ -2935,12 +2965,16 @@ class Cache:
 
         return s
 
-    async def maybe_log_stats(self) -> None:
-        if not self.cfg.metrics_enabled:
-            return
+    def should_run_maintenance(self, now: float | None = None) -> bool:
+        """Return True when the 30-second maintenance/trim cooldown has elapsed."""
+        current = time.time() if now is None else now
+        last_maintenance_ts = max(
+            self._last_log, getattr(self, "_last_maintenance_attempt", 0.0)
+        )
+        return current - last_maintenance_ts >= 30
 
-        now = time.time()
-        if now - self._last_log < 30:  # log at most every 30s
+    async def maybe_log_stats(self) -> None:
+        if not self.should_run_maintenance():  # maintain/log at most every 30s
             return
 
         # Do not make ordinary FUSE reads wait for periodic eviction or stats.
@@ -2953,16 +2987,28 @@ class Cache:
 
         try:
             # A prior caller may have completed while this task was scheduled.
-            if now - self._last_log < 30:
+            if not self.should_run_maintenance():
                 return
 
-            # Proactive safe trim before logging to keep within caps.
+            # Rate-limit failed maintenance attempts separately so a failing
+            # trim() (e.g. transient OSError) waits for the 30s cadence instead of
+            # retrying on every subsequent VFS read; keep _last_log tied to success.
+            self._last_maintenance_attempt = time.time()
+
+            # Proactive safe trim runs even when cache_metrics is disabled so LRU/TTL
+            # caps remain enforced during reads; telemetry logging remains gated below.
+            trim_ok = True
             try:
                 await self.trim()
-            except Exception:
-                pass
+            except Exception as exc:
+                trim_ok = False
+                logger.debug(f"Periodic cache trim skipped: {exc}")
 
-            self._last_log = now
+            if trim_ok:
+                self._last_log = time.time()
+            if not self.cfg.metrics_enabled:
+                return
+
             stats = await self.stats()
             from program.services.streaming import prom_cache_metrics as prom
 

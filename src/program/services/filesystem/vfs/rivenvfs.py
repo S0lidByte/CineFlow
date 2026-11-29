@@ -2842,7 +2842,19 @@ class RivenVFS(pyfuse3.Operations):
             try:
                 cache = di[Cache]
                 _now = time.time()
-                if _now - getattr(cache, "_last_log", 0.0) >= 30:
+                should_run = (
+                    cache.should_run_maintenance(_now)
+                    if callable(getattr(cache, "should_run_maintenance", None))
+                    else (
+                        _now
+                        - max(
+                            getattr(cache, "_last_log", 0.0),
+                            getattr(cache, "_last_maintenance_attempt", 0.0),
+                        )
+                        >= 30
+                    )
+                )
+                if should_run:
                     if self.mounted:
                         self.stream_nursery.start_soon(cache.maybe_log_stats)
                     else:

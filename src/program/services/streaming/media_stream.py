@@ -1124,11 +1124,17 @@ class MediaStream:
                 # the prefetch window; this prevents zero-waiter READY_TRANSIENT
                 # entries from poisoning has_pending() and get_prefetch_uncached().
                 await self._delivery_registry.expire_stale_transients()
-                if label != "Prefetch gap-fill":
-                    chunks = self.chunker.get_prefetch_uncached(
+                raw_chunks = (
+                    self.chunker.get_prefetch_uncached(
                         after_end=consumer_end,
                         count=window,
                     )
+                    if label != "Prefetch gap-fill"
+                    else chunks
+                )
+                chunks = OrderedSet(
+                    c for c in raw_chunks if not self._is_transient_ready(c.start)
+                )
                 if not chunks:
                     break
                 chunk = chunks[0]
@@ -1999,6 +2005,21 @@ class MediaStream:
             DebridServiceRangeNotSatisfiableException,
             DebridServiceFairUsageLimitException,
         ) as e:
+            cause = getattr(e, "__cause__", None)
+            if (
+                isinstance(e, DebridServiceUnableToConnectException)
+                and self.session_statistics.bytes_transferred > 0
+                and isinstance(cause, httpx.HTTPStatusError)
+                and cause.response.status_code == HTTPStatus.SERVICE_UNAVAILABLE
+            ):
+                logger.warning(
+                    self.build_log_message(
+                        "Mid-stream HTTP 503 Service Unavailable after refresh fallback; "
+                        "treating as recoverable reconnect instead of fatal death"
+                    )
+                )
+                raise RecoverableMediaStreamException(e) from e
+
             logger.exception(
                 self.build_log_message(
                     f"{e.__class__.__name__} occurred whilst managing stream connection: {e}"
@@ -2025,6 +2046,12 @@ class MediaStream:
                 # Set to True by _process_chunks when it reads 0 bytes, so the
                 # outer retry loop can refresh the URL before reconnecting.
                 needs_url_refresh = False
+                # Bug-A fix: reset attempt_count after sustained healthy delivery.
+                # Once 16 MiB of body bytes have been transferred without an error
+                # the cumulative retry budget is refreshed so transient CDN glitches
+                # early in the session cannot exhaust the budget for later playback.
+                _HEALTHY_RESET_BYTES = 16 * 1024 * 1024  # 16 MiB
+                _bytes_at_error_reset: int = 0
 
                 seek_range: ChunkRange | None = None
                 run_generation = getattr(
@@ -2042,6 +2069,9 @@ class MediaStream:
                                 seek_range, "position", seek_range.request_range[0]
                             )
                         attempt_count = 0
+                        _bytes_at_error_reset = (
+                            self.session_statistics.bytes_transferred
+                        )
                     failed_connection: StreamConnection | None = None
                     run_generation = getattr(
                         getattr(self, "adaptive_prefetch", None),
@@ -2049,6 +2079,19 @@ class MediaStream:
                         0,
                     )
                     try:
+                        if (
+                            needs_url_refresh
+                            and not url_refresh_attempted
+                            and getattr(
+                                getattr(self, "file_metadata", None),
+                                "original_filename",
+                                None,
+                            )
+                        ):
+                            url_refresh_attempted = True
+                            await self._refresh_download_url()
+                            url_refresh_attempted = False
+                            needs_url_refresh = False
                         async with self.manage_connection(
                             position=position
                         ) as connection:
@@ -2691,10 +2734,14 @@ class MediaStream:
 
                                             if prefetch_window > 0:
                                                 playhead_end = consumer_end
-                                                ahead = (
-                                                    self.chunker.get_prefetch_uncached(
+                                                ahead = OrderedSet(
+                                                    chunk
+                                                    for chunk in self.chunker.get_prefetch_uncached(
                                                         after_end=playhead_end,
                                                         count=prefetch_window,
+                                                    )
+                                                    if not self._is_transient_ready(
+                                                        chunk.start
                                                     )
                                                 )
                                                 if ahead:
@@ -2913,7 +2960,38 @@ class MediaStream:
                         # loop forever on a dead debrid link.
                         if needs_url_refresh and not url_refresh_attempted:
                             url_refresh_attempted = True
-                            await self._refresh_download_url()
+                            try:
+                                await self._refresh_download_url()
+                            except DebridServiceLinkUnavailable as refresh_err:
+                                logger.exception(
+                                    self.build_log_message(
+                                        f"Fatal URL refresh failure from stream: {refresh_err}"
+                                    )
+                                )
+                                if hasattr(self, "_stream_error"):
+                                    self._stream_error.value = refresh_err
+                                if not has_started:
+                                    task_status.started()
+                                    has_started = True
+                                break
+                            except Exception as refresh_err:
+                                logger.warning(
+                                    self.build_log_message(
+                                        f"URL refresh during recovery failed: {refresh_err}"
+                                    )
+                                )
+
+                        # Bug-A fix: if >= 16 MiB of healthy bytes were delivered since
+                        # the last time attempt_count was reset, treat the error as fresh
+                        # and reset the budget.  This prevents 4 transient CDN glitches
+                        # spread over a long session from permanently killing the stream.
+                        _transferred_now = self.session_statistics.bytes_transferred
+                        if (
+                            _transferred_now - _bytes_at_error_reset
+                            >= _HEALTHY_RESET_BYTES
+                        ):
+                            attempt_count = 0
+                            _bytes_at_error_reset = _transferred_now
 
                         should_retry = await self._retry_with_backoff(
                             attempt_count,
@@ -2949,6 +3027,9 @@ class MediaStream:
                             )
                         ):
                             attempt_count = 0
+                            _bytes_at_error_reset = (
+                                self.session_statistics.bytes_transferred
+                            )
                             continue
 
                         self._set_recovery_state(
@@ -2963,6 +3044,9 @@ class MediaStream:
                         # All retries exhausted — reset attempt count so the next
                         # connection attempt (after break/restart) starts fresh.
                         attempt_count = 0
+                        _bytes_at_error_reset = (
+                            self.session_statistics.bytes_transferred
+                        )
                         if hasattr(self, "_stream_error"):
                             self._stream_error.value = e.original_exception
 
@@ -3816,7 +3900,7 @@ class MediaStream:
                     HTTPStatus.GONE,
                     HTTPStatus.SERVICE_UNAVAILABLE,
                 ):
-                    # File can't be found at this URL; try refreshing the URL once
+                    # File can't be found or temporary 503 at this URL; try refreshing once
                     if transport_attempt == 0:
                         failed_url = self.target_url.value
                         has_fresh_url = await self._refresh_download_url(

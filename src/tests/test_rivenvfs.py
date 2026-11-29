@@ -1499,3 +1499,53 @@ def test_mountpoint_lifecycle_defers_sysctl_until_pyfuse3_main_starts(
     trio.run(_run)
     assert events == ["init", "main_start", "tuning"]
     assert received_mountpoint == mock_vfs._mountpoint
+
+
+def test_rivenvfs_read_skips_maintenance_spawn_during_failed_trim_cooldown(
+    mock_vfs, tmp_path, monkeypatch
+):
+    """VFS read guard must mirror failed-trim cooldown and allow retry after 30s."""
+    import time
+
+    import pyfuse3
+
+    import program.services.filesystem.vfs.rivenvfs as vfs_mod
+    from program.services.streaming.cache import Cache, CacheConfig
+
+    cache = Cache(
+        cfg=CacheConfig(
+            cache_dir=tmp_path / "cache",
+            max_size_bytes=32 * 1024 * 1024,
+            metrics_enabled=False,
+        )
+    )
+
+    async def failing_trim() -> None:
+        raise OSError("transient trim failure")
+
+    cache.trim = failing_trim  # type: ignore[method-assign]
+    monkeypatch.setitem(vfs_mod.di._services, Cache, cache)  # type: ignore[attr-defined]
+
+    mock_vfs.mounted = True
+    mock_vfs.stream_nursery = MagicMock()
+
+    async def _run() -> None:
+        # First maintenance run fails: _last_log stays 0.0, cooldown is active.
+        await cache.maybe_log_stats()
+        assert cache._last_log == 0.0
+        assert not cache.should_run_maintenance()
+
+        # Subsequent mounted VFS read must NOT spawn a maintenance task during cooldown.
+        with pytest.raises(pyfuse3.FUSEError):
+            await mock_vfs.read(pyfuse3.FileHandleT(999), 0, 128)
+        mock_vfs.stream_nursery.start_soon.assert_not_called()
+
+        # After 30s cooldown expires, maintenance is eligible and scheduled again.
+        cache._last_maintenance_attempt = time.time() - 31.0
+        with pytest.raises(pyfuse3.FUSEError):
+            await mock_vfs.read(pyfuse3.FileHandleT(999), 0, 128)
+        mock_vfs.stream_nursery.start_soon.assert_called_once_with(
+            cache.maybe_log_stats
+        )
+
+    trio.run(_run)
