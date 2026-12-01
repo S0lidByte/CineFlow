@@ -2,6 +2,7 @@ import asyncio
 import json
 import math
 from datetime import datetime, timedelta
+from threading import RLock
 from typing import Annotated, Any, Literal, TypeAlias, cast
 from uuid import uuid4
 
@@ -178,6 +179,7 @@ class ScrapingSession:
         magnet: str | None = None,
         min_filesize_override: int | None = None,
         max_filesize_override: int | None = None,
+        is_queued_uncached: bool = False,
     ):
         self.id = id
         self.item_id = item_id
@@ -188,6 +190,7 @@ class ScrapingSession:
         self.magnet = magnet
         self.min_filesize_override = min_filesize_override
         self.max_filesize_override = max_filesize_override
+        self.is_queued_uncached = is_queued_uncached
         self.torrent_id: int | str | None = None
         self.torrent_info: TorrentInfo | None = None
         self.containers: TorrentContainer | None = None
@@ -201,6 +204,7 @@ class ScrapingSessionManager:
     def __init__(self):
         self.sessions = dict[str, ScrapingSession]()
         self.downloader: Downloader | None = None
+        self._lock = RLock()
 
     def set_downloader(self, downloader: Downloader):
         """Set the downloader for the session manager"""
@@ -217,6 +221,8 @@ class ScrapingSessionManager:
         min_filesize_override: int | None = None,
         max_filesize_override: int | None = None,
         downloader_service: str | None = None,
+        is_queued_uncached: bool = False,
+        register: bool = True,
     ) -> ScrapingSession:
         """Create a new scraping session"""
         session_id = str(uuid4())
@@ -230,9 +236,12 @@ class ScrapingSessionManager:
             magnet,
             min_filesize_override,
             max_filesize_override,
+            is_queued_uncached=is_queued_uncached,
         )
         session.downloader_service = downloader_service
-        self.sessions[session_id] = session
+        if register:
+            with self._lock:
+                self.sessions[session_id] = session
         return session
 
     @staticmethod
@@ -253,12 +262,15 @@ class ScrapingSessionManager:
     def get_session(self, session_id: str) -> ScrapingSession | None:
         """Get a scraping session by ID"""
 
-        session = self.sessions.get(session_id)
+        with self._lock:
+            session = self.sessions.get(session_id)
 
-        if not session:
-            return None
+            if not session:
+                return None
 
-        if datetime.now() > session.expires_at:
+            is_expired = datetime.now() > session.expires_at
+
+        if is_expired:
             self.abort_session(session_id)
             return None
 
@@ -281,11 +293,13 @@ class ScrapingSessionManager:
     def abort_session(self, session_id: str):
         """Abort a scraping session"""
 
-        session = self.sessions.pop(session_id, None)
+        with self._lock:
+            session = self.sessions.pop(session_id, None)
 
         if (
             session
             and session.torrent_id
+            and not session.is_queued_uncached
             and self.downloader
             and (
                 service := self.get_session_service(
@@ -310,17 +324,19 @@ class ScrapingSessionManager:
             return
 
         logger.debug(f"Completing session {session_id} for item {session.item_id}")
-        self.sessions.pop(session_id)
+        with self._lock:
+            self.sessions.pop(session_id, None)
 
     def cleanup_expired(self, background_tasks: BackgroundTasks):
         """Cleanup expired scraping sessions"""
 
         current_time = datetime.now()
-        expired = [
-            session_id
-            for session_id, session in self.sessions.items()
-            if current_time > session.expires_at
-        ]
+        with self._lock:
+            expired = [
+                session_id
+                for session_id, session in list(self.sessions.items())
+                if current_time > session.expires_at
+            ]
         for session_id in expired:
             background_tasks.add_task(self.abort_session, session_id)
 
@@ -1225,6 +1241,8 @@ async def start_manual_session(
                             detail=f"Failed to retrieve torrent info from Real-Debrid for transfer {tid}: {exc}",
                         ) from exc
 
+                # Uncached transfers are handed off to rd_transfers_service / OperationLedger;
+                # do not register an expiring manual session that would delete the remote torrent.
                 session_obj = scraping_session_manager.create_session(
                     item.id,
                     info_hash,
@@ -1233,12 +1251,8 @@ async def start_manual_session(
                     tmdb_id=tmdb_id,
                     tvdb_id=tvdb_id,
                     downloader_service=rd_service.key,
-                )
-                scraping_session_manager.update_session(
-                    session_id=session_obj.id,
-                    torrent_id=tid,
-                    torrent_info=info,
-                    containers=None,
+                    is_queued_uncached=True,
+                    register=False,
                 )
                 return StartSessionResponse(
                     message=f"Uncached torrent queued for cloud download (status: {info.status})",
@@ -1396,10 +1410,25 @@ async def session_action(
 
     # === SELECT FILES ===
     if request.action == "select_files":
-        if not request.files:
+        if not request.files or not request.files.root:
             raise HTTPException(
                 status_code=400, detail="files required for select_files action"
             )
+
+        file_ids: list[int] = []
+        for fid, debrid_file in request.files.root.items():
+            if not (fid.isascii() and fid.isdigit()):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Invalid file ID key {fid!r} for select_files action",
+                )
+            parsed_id = int(fid)
+            if debrid_file.file_id is not None and debrid_file.file_id != parsed_id:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Mismatched file ID {debrid_file.file_id} for key {fid!r}",
+                )
+            file_ids.append(parsed_id)
 
         if services := di[Program].services:
             downloader = services.downloader
@@ -1422,15 +1451,14 @@ async def session_action(
                 detail="Could not resolve downloader service for session",
             )
 
-        download_type: Literal["cached", "uncached"] = "uncached"
-        if (
-            scraping_session.containers
-            and request.files.model_dump() in scraping_session.containers
-        ):
-            download_type = "cached"
+        download_type: Literal["cached", "uncached"] = (
+            "cached"
+            if scraping_session.containers
+            and scraping_session.containers.contains_file_ids(file_ids)
+            else "uncached"
+        )
 
         try:
-            file_ids = [int(fid) for fid in request.files.root.keys() if fid.isdigit()]
             session_service.select_files(scraping_session.torrent_id, file_ids)
             scraping_session.selected_files = request.files.model_dump()
         except Exception as e:

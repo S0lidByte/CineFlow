@@ -98,6 +98,10 @@ def scrape_client(monkeypatch):
     monkeypatch.setenv("BFF_API_KEY", TEST_BFF_API_KEY)
     monkeypatch.setenv("ACTOR_CONTEXT_SECRET", TEST_ACTOR_SECRET)
 
+    from routers.secure.scrape import scraping_session_manager
+
+    scraping_session_manager.sessions.clear()
+    scraping_session_manager.downloader = None
     rd_transfers_service.invalidate_cache()
 
     app = FastAPI()
@@ -614,3 +618,336 @@ def test_real_resolve_torrent_container_integrated_with_start_session_uncached(
     assert data["parsed_files"] == []
     assert data["torrent_id"] == "submit-tid-901"
     assert "queued for cloud download" in data["message"].lower()
+
+
+def test_uncached_queued_transfer_not_deleted_after_session_expiry(
+    scrape_client, monkeypatch
+):
+    """Queued uncached cloud transfers must not be deleted when manual session TTL expires (NEW-C1)."""
+    from datetime import timedelta
+
+    from routers.secure.scrape import scraping_session_manager
+
+    client, session_factory = scrape_client
+    scraping_session_manager.sessions.clear()
+
+    with session_factory() as session:
+        movie = Movie({"title": "Expiry Safe Movie", "year": 2026})
+        movie.id = 707
+        session.add(movie)
+        session.commit()
+
+    test_hash = "d" * 40
+    magnet = f"magnet:?xt=urn:btih:{test_hash}&dn=Expiry.Safe.Movie.mkv"
+
+    mock_rd = MagicMock()
+    mock_rd.key = "realdebrid"
+    mock_rd.initialized = True
+    mock_rd.api.session.breakers = {}
+    mock_rd._fair_usage_remaining.return_value = 0.0
+    mock_rd.add_torrent.return_value = "rd-keep-707"
+    mock_rd.get_torrent_info.return_value = _make_torrent_info(
+        "rd-keep-707", name="Expiry.Safe.Movie.mkv", status="downloading"
+    )
+
+    downloader = FakeDownloaderHolder(
+        services_dict={RealDebridDownloader: mock_rd},
+        initialized_services=[mock_rd],
+    )
+    mock_prog = MagicMock()
+    mock_prog.services.downloader = downloader
+    monkeypatch.setattr(
+        "routers.secure.scrape.di",
+        {__import__("program.program").program.Program: mock_prog},
+    )
+    monkeypatch.setattr(
+        "routers.secure.scrape.resolve_torrent_container",
+        AsyncMock(return_value=(None, "No files found in torrent", None)),
+    )
+
+    res = client.post(
+        "/api/v1/scrape/start_session",
+        params={"item_id": 707, "allow_uncached": True, "magnet": magnet},
+        headers=_signed_bff_headers(),
+    )
+    assert res.status_code == 200, res.text
+    queued_session_id = res.json()["session_id"]
+
+    # Handed-off cloud transfers are not kept in the expiring manual session registry
+    assert queued_session_id not in scraping_session_manager.sessions
+
+    # Defense-in-depth: an expired queued-uncached session left in registry must
+    # still never delete the remote torrent when cleanup_expired runs on a 200 response
+    past = datetime.now() - timedelta(minutes=10)
+    defense_session = scraping_session_manager.create_session(
+        707,
+        test_hash,
+        downloader_service=mock_rd.key,
+        is_queued_uncached=True,
+        register=True,
+    )
+    defense_session.torrent_id = "rd-keep-707"
+    defense_session.expires_at = past
+
+    # Second start_session call returning 200 triggers Starlette BackgroundTasks cleanup_expired
+    with session_factory() as session:
+        movie2 = Movie({"title": "Second Movie", "year": 2026})
+        movie2.id = 708
+        session.add(movie2)
+        session.commit()
+
+    second_hash = "e" * 40
+    mock_rd.add_torrent.return_value = "rd-second-708"
+    mock_rd.get_torrent_info.return_value = _make_torrent_info(
+        "rd-second-708", name="Second.Movie.mkv", status="downloading"
+    )
+    second_res = client.post(
+        "/api/v1/scrape/start_session",
+        params={
+            "item_id": 708,
+            "allow_uncached": True,
+            "magnet": f"magnet:?xt=urn:btih:{second_hash}&dn=Second.Movie.mkv",
+        },
+        headers=_signed_bff_headers(),
+    )
+    assert second_res.status_code == 200, second_res.text
+    assert defense_session.id not in scraping_session_manager.sessions
+
+    # Direct synchronous expiry via get_session must also preserve remote torrent
+    sync_defense = scraping_session_manager.create_session(
+        707,
+        test_hash,
+        downloader_service=mock_rd.key,
+        is_queued_uncached=True,
+        register=True,
+    )
+    sync_defense.torrent_id = "rd-keep-707"
+    sync_defense.expires_at = past
+    assert scraping_session_manager.get_session(sync_defense.id) is None
+
+    mock_rd.delete_torrent.assert_not_called()
+
+
+def test_cached_select_files_returns_cached_download_type(scrape_client, monkeypatch):
+    """Selecting file IDs present in session cached container returns download_type='cached' (H5)."""
+    from routers.secure.scrape import scraping_session_manager
+
+    client, session_factory = scrape_client
+    scraping_session_manager.sessions.clear()
+
+    with session_factory() as session:
+        movie = Movie({"title": "Cached Select Movie", "year": 2026})
+        movie.id = 709
+        session.add(movie)
+        session.commit()
+
+    test_hash = "f" * 40
+    magnet = f"magnet:?xt=urn:btih:{test_hash}&dn=Cached.Select.Movie.mkv"
+
+    cached_file_1 = DebridFile.create(
+        path="/Cached.Select.Movie.mkv",
+        filename="Cached.Select.Movie.mkv",
+        filesize_bytes=2_000_000_000,
+        filetype="movie",
+        file_id=1,
+    )
+    cached_file_2 = DebridFile.create(
+        path="/Cached.Select.Movie.Extras.mkv",
+        filename="Cached.Select.Movie.Extras.mkv",
+        filesize_bytes=1_200_000_000,
+        filetype="movie",
+        file_id=2,
+    )
+    cached_container = TorrentContainer(
+        infohash=test_hash,
+        files=[cached_file_1, cached_file_2],
+        torrent_id="cached-select-709",
+        torrent_info=None,
+    )
+
+    mock_rd = MagicMock()
+    mock_rd.key = "realdebrid"
+    mock_rd.initialized = True
+    mock_rd.get_torrent_info.return_value = _make_torrent_info(
+        "cached-select-709", name="Cached.Select.Movie.mkv", status="downloaded"
+    )
+    mock_rd.select_files = MagicMock()
+
+    downloader = FakeDownloaderHolder(
+        services_dict={RealDebridDownloader: mock_rd},
+        initialized_services=[mock_rd],
+    )
+    mock_prog = MagicMock()
+    mock_prog.services.downloader = downloader
+    monkeypatch.setattr(
+        "routers.secure.scrape.di",
+        {__import__("program.program").program.Program: mock_prog},
+    )
+    monkeypatch.setattr(
+        "routers.secure.scrape.resolve_torrent_container",
+        AsyncMock(return_value=(cached_container, None, mock_rd)),
+    )
+
+    start_res = client.post(
+        "/api/v1/scrape/start_session",
+        params={"item_id": 709, "allow_uncached": False, "magnet": magnet},
+        headers=_signed_bff_headers(),
+    )
+    assert start_res.status_code == 200, start_res.text
+    session_id = start_res.json()["session_id"]
+
+    # Subset of cached file IDs reports cached
+    select_res = client.post(
+        f"/api/v1/scrape/session/{session_id}",
+        json={
+            "action": "select_files",
+            "files": {
+                "1": {
+                    "file_id": 1,
+                    "filename": "Cached.Select.Movie.mkv",
+                    "filesize": 2_000_000_000,
+                }
+            },
+        },
+        headers=_signed_bff_headers(),
+    )
+    assert select_res.status_code == 200, select_res.text
+    assert select_res.json()["download_type"] == "cached"
+
+    # Empty selection must return 400 and avoid RealDebrid select_files(..., []) == "all"
+    empty_res = client.post(
+        f"/api/v1/scrape/session/{session_id}",
+        json={"action": "select_files", "files": {}},
+        headers=_signed_bff_headers(),
+    )
+    assert empty_res.status_code == 400
+
+    # Non-digit keys and key/file_id mismatches must return 400
+    invalid_key_res = client.post(
+        f"/api/v1/scrape/session/{session_id}",
+        json={
+            "action": "select_files",
+            "files": {
+                "abc": {
+                    "file_id": 1,
+                    "filename": "Cached.Select.Movie.mkv",
+                    "filesize": 2_000_000_000,
+                }
+            },
+        },
+        headers=_signed_bff_headers(),
+    )
+    assert invalid_key_res.status_code == 400
+
+    mismatch_res = client.post(
+        f"/api/v1/scrape/session/{session_id}",
+        json={
+            "action": "select_files",
+            "files": {
+                "1": {
+                    "file_id": 99,
+                    "filename": "Other.mkv",
+                    "filesize": 1_500_000_000,
+                }
+            },
+        },
+        headers=_signed_bff_headers(),
+    )
+    assert mismatch_res.status_code == 400
+
+    # Unknown or mixed valid+unknown file IDs report uncached
+    miss_res = client.post(
+        f"/api/v1/scrape/session/{session_id}",
+        json={
+            "action": "select_files",
+            "files": {
+                "1": {
+                    "file_id": 1,
+                    "filename": "Cached.Select.Movie.mkv",
+                    "filesize": 2_000_000_000,
+                },
+                "99": {
+                    "file_id": 99,
+                    "filename": "Other.mkv",
+                    "filesize": 1_500_000_000,
+                },
+            },
+        },
+        headers=_signed_bff_headers(),
+    )
+    assert miss_res.status_code == 200, miss_res.text
+    assert miss_res.json()["download_type"] == "uncached"
+
+    assert cached_container.contains_file_ids([1]) is True
+    assert cached_container.contains_file_ids([1, 2]) is True
+    assert cached_container.contains_file_ids([]) is False
+    assert cached_container.contains_file_ids([1, 99]) is False
+    empty_container = TorrentContainer(infohash=test_hash, files=[])
+    assert empty_container.contains_file_ids([1]) is False
+    alldebrid_none_ids = TorrentContainer(
+        infohash=test_hash,
+        files=[
+            DebridFile.create(
+                path="/NoId.mkv",
+                filename="NoId.mkv",
+                filesize_bytes=2_000_000_000,
+                filetype="movie",
+                file_id=None,
+            )
+        ],
+    )
+    assert alldebrid_none_ids.contains_file_ids([1]) is False
+    zero_id_container = TorrentContainer(
+        infohash=test_hash,
+        files=[
+            DebridFile.create(
+                path="/ZeroId.mkv",
+                filename="ZeroId.mkv",
+                filesize_bytes=2_000_000_000,
+                filetype="movie",
+                file_id=0,
+            )
+        ],
+    )
+    assert zero_id_container.contains_file_ids([0]) is True
+
+
+def test_expired_cached_session_still_cleans_up_torrent(scrape_client, monkeypatch):
+    """Regular cached manual sessions continue deleting orphaned torrents on expiry."""
+    from datetime import timedelta
+
+    from routers.secure.scrape import scraping_session_manager
+
+    client, session_factory = scrape_client
+    with session_factory() as session:
+        movie = Movie({"title": "Normal Cached Expiry", "year": 2026})
+        movie.id = 710
+        session.add(movie)
+        session.commit()
+
+    mock_rd = MagicMock()
+    mock_rd.key = "realdebrid"
+    mock_rd.initialized = True
+    mock_rd.delete_torrent = MagicMock()
+
+    downloader = FakeDownloaderHolder(
+        services_dict={RealDebridDownloader: mock_rd},
+        initialized_services=[mock_rd],
+    )
+    mock_prog = MagicMock()
+    mock_prog.services.downloader = downloader
+    monkeypatch.setattr(
+        "routers.secure.scrape.di",
+        {__import__("program.program").program.Program: mock_prog},
+    )
+
+    from routers.secure.scrape import initialize_downloader
+
+    initialize_downloader(downloader)
+    normal_session = scraping_session_manager.create_session(
+        710, "0" * 40, downloader_service="realdebrid"
+    )
+    normal_session.torrent_id = "rd-normal-710"
+    normal_session.expires_at = datetime.now() - timedelta(minutes=6)
+    assert scraping_session_manager.get_session(normal_session.id) is None
+    mock_rd.delete_torrent.assert_called_once_with("rd-normal-710")
