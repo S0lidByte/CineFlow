@@ -673,23 +673,21 @@ def test_uncached_queued_transfer_not_deleted_after_session_expiry(
     assert res.status_code == 200, res.text
     queued_session_id = res.json()["session_id"]
 
-    # Handed-off cloud transfers are not kept in the expiring manual session registry
-    assert queued_session_id not in scraping_session_manager.sessions
+    # Handed-off cloud transfer session is registered, rejects manual selection
+    # actions cleanly with 400, and survives 5-minute TTL expiry without deletion.
+    assert queued_session_id in scraping_session_manager.sessions
 
-    # Defense-in-depth: an expired queued-uncached session left in registry must
-    # still never delete the remote torrent when cleanup_expired runs on a 200 response
-    past = datetime.now() - timedelta(minutes=10)
-    defense_session = scraping_session_manager.create_session(
-        707,
-        test_hash,
-        downloader_service=mock_rd.key,
-        is_queued_uncached=True,
-        register=True,
+    invalid_action_res = client.post(
+        f"/api/v1/scrape/session/{queued_session_id}",
+        json={"action": "complete"},
+        headers=_signed_bff_headers(),
     )
-    defense_session.torrent_id = "rd-keep-707"
-    defense_session.expires_at = past
+    assert invalid_action_res.status_code == 400
 
-    # Second start_session call returning 200 triggers Starlette BackgroundTasks cleanup_expired
+    # Expire the queued uncached session and trigger Starlette BackgroundTasks via 200 OK
+    past = datetime.now() - timedelta(minutes=10)
+    scraping_session_manager.sessions[queued_session_id].expires_at = past
+
     with session_factory() as session:
         movie2 = Movie({"title": "Second Movie", "year": 2026})
         movie2.id = 708
@@ -711,7 +709,7 @@ def test_uncached_queued_transfer_not_deleted_after_session_expiry(
         headers=_signed_bff_headers(),
     )
     assert second_res.status_code == 200, second_res.text
-    assert defense_session.id not in scraping_session_manager.sessions
+    assert queued_session_id not in scraping_session_manager.sessions
 
     # Direct synchronous expiry via get_session must also preserve remote torrent
     sync_defense = scraping_session_manager.create_session(
@@ -726,6 +724,22 @@ def test_uncached_queued_transfer_not_deleted_after_session_expiry(
     assert scraping_session_manager.get_session(sync_defense.id) is None
 
     mock_rd.delete_torrent.assert_not_called()
+
+    # Explicit abort by media:request user on active queued session delegates cleanly to cancel_transfer
+    active_second_session_id = second_res.json()["session_id"]
+    with patch.object(
+        rd_transfers_service,
+        "cancel_transfer",
+        return_value=MagicMock(success=True, message="Cancelled"),
+    ) as mock_cancel:
+        abort_res = client.post(
+            f"/api/v1/scrape/session/{active_second_session_id}",
+            json={"action": "abort"},
+            headers=_signed_bff_headers(),
+        )
+    assert abort_res.status_code == 200, abort_res.text
+    mock_cancel.assert_called_once_with("rd-second-708")
+    assert active_second_session_id not in scraping_session_manager.sessions
 
 
 def test_cached_select_files_returns_cached_download_type(scrape_client, monkeypatch):

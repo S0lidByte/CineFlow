@@ -271,7 +271,7 @@ class ScrapingSessionManager:
             is_expired = datetime.now() > session.expires_at
 
         if is_expired:
-            self.abort_session(session_id)
+            self.expire_session(session_id)
             return None
 
         return session
@@ -290,31 +290,53 @@ class ScrapingSessionManager:
 
         return session
 
+    def _delete_session_torrent(self, session: ScrapingSession, reason: str) -> None:
+        """Delete remote torrent for an interactive session unless handed off to cloud queuing."""
+
+        if not session.torrent_id or session.is_queued_uncached or not self.downloader:
+            return
+
+        service = self.get_session_service(self.downloader, session.downloader_service)
+        if not service:
+            return
+
+        try:
+            service.delete_torrent(session.torrent_id)
+            logger.debug(f"Deleted torrent for {reason} session {session.id}")
+        except Exception as e:
+            logger.error(
+                f"Failed to delete torrent for {reason} session {session.id}: {e}"
+            )
+
+    def expire_session(self, session_id: str) -> None:
+        """Expire a scraping session without deleting handed-off queued cloud transfers."""
+
+        with self._lock:
+            session = self.sessions.pop(session_id, None)
+
+        if not session:
+            return
+
+        if session.is_queued_uncached:
+            logger.debug(
+                f"Expired queued uncached session {session_id} for item {session.item_id}; preserving remote transfer {session.torrent_id}"
+            )
+            return
+
+        self._delete_session_torrent(session, "expired")
+        logger.debug(f"Expired session {session_id} for item {session.item_id}")
+
     def abort_session(self, session_id: str):
         """Abort a scraping session"""
 
         with self._lock:
             session = self.sessions.pop(session_id, None)
 
-        if (
-            session
-            and session.torrent_id
-            and not session.is_queued_uncached
-            and self.downloader
-            and (
-                service := self.get_session_service(
-                    self.downloader, session.downloader_service
-                )
-            )
-        ):
-            try:
-                service.delete_torrent(session.torrent_id)
-                logger.debug(f"Deleted torrent for aborted session {session_id}")
-            except Exception as e:
-                logger.error(f"Failed to delete torrent for session {session_id}: {e}")
+        if not session:
+            return
 
-        if session:
-            logger.debug(f"Aborted session {session_id} for item {session.item_id}")
+        self._delete_session_torrent(session, "aborted")
+        logger.debug(f"Aborted session {session_id} for item {session.item_id}")
 
     def complete_session(self, session_id: str):
         """Complete a scraping session"""
@@ -338,7 +360,7 @@ class ScrapingSessionManager:
                 if current_time > session.expires_at
             ]
         for session_id in expired:
-            background_tasks.add_task(self.abort_session, session_id)
+            background_tasks.add_task(self.expire_session, session_id)
 
 
 scraping_session_manager = ScrapingSessionManager()
@@ -1242,7 +1264,8 @@ async def start_manual_session(
                         ) from exc
 
                 # Uncached transfers are handed off to rd_transfers_service / OperationLedger;
-                # do not register an expiring manual session that would delete the remote torrent.
+                # register the session for explicit abort/action contract clarity while exempting
+                # 5-minute TTL expiry cleanup from deleting the active remote transfer.
                 session_obj = scraping_session_manager.create_session(
                     item.id,
                     info_hash,
@@ -1252,7 +1275,12 @@ async def start_manual_session(
                     tvdb_id=tvdb_id,
                     downloader_service=rd_service.key,
                     is_queued_uncached=True,
-                    register=False,
+                )
+                scraping_session_manager.update_session(
+                    session_id=session_obj.id,
+                    torrent_id=tid,
+                    torrent_info=info,
+                    containers=None,
                 )
                 return StartSessionResponse(
                     message=f"Uncached torrent queued for cloud download (status: {info.status})",
@@ -1408,11 +1436,36 @@ async def session_action(
     if not scraping_session:
         raise HTTPException(status_code=404, detail="Session not found or expired")
 
+    if scraping_session.is_queued_uncached:
+        if request.action == "abort":
+            if scraping_session.torrent_id:
+                from program.services.downloaders.realdebrid_transfers import (
+                    rd_transfers_service,
+                )
+
+                await asyncio.to_thread(
+                    rd_transfers_service.cancel_transfer,
+                    str(scraping_session.torrent_id),
+                )
+            scraping_session_manager.abort_session(session_id)
+            return MessageResponse(
+                message=f"Cancelled queued transfer session {session_id}"
+            )
+
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Queued uncached transfers are monitored automatically and do not "
+                "accept manual file selection actions."
+            ),
+        )
+
     # === SELECT FILES ===
     if request.action == "select_files":
         if not request.files or not request.files.root:
             raise HTTPException(
-                status_code=400, detail="files required for select_files action"
+                status_code=400,
+                detail="At least one file must be selected for select_files action",
             )
 
         if services := di[Program].services:
