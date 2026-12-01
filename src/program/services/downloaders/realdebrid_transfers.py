@@ -727,44 +727,74 @@ class RealDebridTransfersService:
         # Fence outbox operations and reset media state
         now = datetime.now(UTC)
         media_item_id = detail.media_item_id
+        should_cancel_em_job = True
         with db_session() as session:
             if media_item_id:
                 query = select(OperationLedger).where(
                     OperationLedger.media_item_id == media_item_id,
                     OperationLedger.status.in_(["pending", "processing"]),
                 )
-                if detail.operation_id:
-                    query = query.where(OperationLedger.id == detail.operation_id)
-                active_operations = session.execute(query).scalars().all()
+                candidate_operations = session.execute(query).scalars().all()
 
-                for operation in active_operations:
+                matched_operations = [
+                    op
+                    for op in candidate_operations
+                    if str((op.payload or {}).get("torrent_id", "")) == str(transfer_id)
+                ]
+                if not matched_operations and detail.operation_id:
+                    matched_operations = [
+                        op
+                        for op in candidate_operations
+                        if str(op.id) == str(detail.operation_id)
+                        and (op.payload or {}).get("torrent_id") is None
+                    ]
+
+                for operation in matched_operations:
                     operation.status = "failed"
                     operation.error_classification = "CANCELLED"
                     operation.error_message = f"Transfer {transfer_id} cancelled by user via Transfers Activity"
                     operation.completed_at = now
                     operation.updated_at = now
 
+                other_pending_poll = any(
+                    op.operation_type == "realdebrid.poll_transfer"
+                    and op not in matched_operations
+                    for op in candidate_operations
+                )
+
                 # Reset media active stream only if it still references this transfer.
                 item = session.get(MediaItem, media_item_id)
+                active_stream_points_elsewhere = False
                 if item and item.active_stream:
-                    if (
-                        str(getattr(item.active_stream, "id", "")) == str(transfer_id)
-                        or str(getattr(item.active_stream, "infohash", "")).lower()
-                        == detail.hash.lower()
-                    ):
+                    active_stream_id = getattr(item.active_stream, "id", None)
+                    active_infohash = str(
+                        getattr(item.active_stream, "infohash", "") or ""
+                    ).lower()
+                    matches_active = (
+                        str(active_stream_id) == str(transfer_id)
+                        if active_stream_id
+                        else active_infohash == detail.hash.lower()
+                    )
+                    if matches_active:
                         item.active_stream = None
                         if item.last_state in (States.Scraped, States.Failed):
                             item.last_state = States.Indexed
+                    else:
+                        active_stream_points_elsewhere = True
+
+                should_cancel_em_job = (
+                    not other_pending_poll and not active_stream_points_elsewhere
+                )
 
             session.commit()
 
-        # 6. Cancel in-flight jobs in EventManager
+        # 6. Cancel in-flight jobs in EventManager only if item has no newer transfer active
         try:
             from kink import di
 
             from program.program import Program
 
-            if Program in di and media_item_id:
+            if Program in di and media_item_id and should_cancel_em_job:
                 di[Program].em.cancel_job(media_item_id)
         except Exception as e:
             logger.debug(f"Failed to cancel em job for item {media_item_id}: {e}")
