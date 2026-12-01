@@ -951,3 +951,103 @@ def test_expired_cached_session_still_cleans_up_torrent(scrape_client, monkeypat
     normal_session.expires_at = datetime.now() - timedelta(minutes=6)
     assert scraping_session_manager.get_session(normal_session.id) is None
     mock_rd.delete_torrent.assert_called_once_with("rd-normal-710")
+
+
+def test_alldebrid_idless_select_files_succeeds_and_reports_cached(
+    scrape_client, monkeypatch
+):
+    """AllDebrid cached files have file_id=None and support filename-keyed selection without HTTP 400."""
+    from routers.secure.scrape import scraping_session_manager
+
+    client, session_factory = scrape_client
+    with session_factory() as session:
+        movie = Movie({"title": "AllDebrid Cached Movie", "year": 2026})
+        movie.id = 711
+        session.add(movie)
+        session.commit()
+
+    test_hash = "9" * 40
+    ad_file = DebridFile.create(
+        path="/AllDebrid.Cached.Movie.mkv",
+        filename="AllDebrid.Cached.Movie.mkv",
+        filesize_bytes=2_100_000_000,
+        filetype="movie",
+        file_id=None,
+    )
+    ad_container = TorrentContainer(
+        infohash=test_hash,
+        files=[ad_file],
+        torrent_id=71101,
+        torrent_info=None,
+    )
+
+    mock_ad = MagicMock()
+    mock_ad.key = "alldebrid"
+    mock_ad.initialized = True
+    mock_ad.get_torrent_info.return_value = _make_torrent_info(
+        "71101", name="AllDebrid.Cached.Movie.mkv", status="ready"
+    )
+    mock_ad.select_files = MagicMock()
+
+    downloader = FakeDownloaderHolder(
+        services_dict={AllDebridDownloader: mock_ad},
+        initialized_services=[mock_ad],
+    )
+    mock_prog = MagicMock()
+    mock_prog.services.downloader = downloader
+    monkeypatch.setattr(
+        "routers.secure.scrape.di",
+        {__import__("program.program").program.Program: mock_prog},
+    )
+    monkeypatch.setattr(
+        "routers.secure.scrape.resolve_torrent_container",
+        AsyncMock(return_value=(ad_container, None, mock_ad)),
+    )
+
+    start_res = client.post(
+        "/api/v1/scrape/start_session",
+        params={
+            "item_id": 711,
+            "allow_uncached": False,
+            "magnet": f"magnet:?xt=urn:btih:{test_hash}&dn=AllDebrid.Cached.Movie.mkv",
+        },
+        headers=_signed_bff_headers(),
+    )
+    assert start_res.status_code == 200, start_res.text
+    session_id = start_res.json()["session_id"]
+
+    select_res = client.post(
+        f"/api/v1/scrape/session/{session_id}",
+        json={
+            "action": "select_files",
+            "files": {
+                "AllDebrid.Cached.Movie.mkv": {
+                    "file_id": None,
+                    "filename": "AllDebrid.Cached.Movie.mkv",
+                    "filesize": 2_100_000_000,
+                }
+            },
+        },
+        headers=_signed_bff_headers(),
+    )
+    assert select_res.status_code == 200, select_res.text
+    assert select_res.json()["download_type"] == "cached"
+    mock_ad.select_files.assert_called_once_with(71101, [])
+
+    miss_res = client.post(
+        f"/api/v1/scrape/session/{session_id}",
+        json={
+            "action": "select_files",
+            "files": {
+                "Other.Movie.mkv": {
+                    "file_id": None,
+                    "filename": "Other.Movie.mkv",
+                    "filesize": 1_000_000_000,
+                }
+            },
+        },
+        headers=_signed_bff_headers(),
+    )
+    assert miss_res.status_code == 200, miss_res.text
+    assert miss_res.json()["download_type"] == "uncached"
+    assert scraping_session_manager.get_session(session_id) is not None

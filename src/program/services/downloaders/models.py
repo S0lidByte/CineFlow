@@ -227,6 +227,19 @@ class TorrentContainer(BaseModel):
             return False
         return requested_ids.issubset(self.file_ids)
 
+    def contains_files(self, files: Iterable[DebridFile]) -> bool:
+        """Return True when all requested files exist in this cached container."""
+
+        requested = list(files)
+        if not requested or not self.cached:
+            return False
+        if all(file.file_id is not None for file in requested) and self.file_ids:
+            return self.contains_file_ids(
+                file.file_id for file in requested if file.file_id is not None
+            )
+        cached_keys = {(file.filename, file.filesize) for file in self.files}
+        return all((file.filename, file.filesize) in cached_keys for file in requested)
+
     def to_dict(self) -> dict[str, Any]:
         """Convert the TorrentContainer to a dictionary including the infohash"""
 

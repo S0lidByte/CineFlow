@@ -1415,21 +1415,6 @@ async def session_action(
                 status_code=400, detail="files required for select_files action"
             )
 
-        file_ids: list[int] = []
-        for fid, debrid_file in request.files.root.items():
-            if not (fid.isascii() and fid.isdigit()):
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Invalid file ID key {fid!r} for select_files action",
-                )
-            parsed_id = int(fid)
-            if debrid_file.file_id is not None and debrid_file.file_id != parsed_id:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Mismatched file ID {debrid_file.file_id} for key {fid!r}",
-                )
-            file_ids.append(parsed_id)
-
         if services := di[Program].services:
             downloader = services.downloader
         else:
@@ -1451,11 +1436,34 @@ async def session_action(
                 detail="Could not resolve downloader service for session",
             )
 
+        requires_numeric_ids = getattr(session_service, "key", None) != "alldebrid"
+        file_ids: list[int] = []
+        for fid, debrid_file in request.files.root.items():
+            if fid.isascii() and fid.isdigit():
+                parsed_id = int(fid)
+                if debrid_file.file_id is not None and debrid_file.file_id != parsed_id:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Mismatched file ID {debrid_file.file_id} for key {fid!r}",
+                    )
+                file_ids.append(parsed_id)
+            elif requires_numeric_ids or debrid_file.file_id is not None:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Invalid file ID key {fid!r} for select_files action",
+                )
+
+        if scraping_session.containers and not requires_numeric_ids:
+            is_cached = scraping_session.containers.contains_files(
+                request.files.root.values()
+            )
+        elif scraping_session.containers:
+            is_cached = scraping_session.containers.contains_file_ids(file_ids)
+        else:
+            is_cached = False
+
         download_type: Literal["cached", "uncached"] = (
-            "cached"
-            if scraping_session.containers
-            and scraping_session.containers.contains_file_ids(file_ids)
-            else "uncached"
+            "cached" if is_cached else "uncached"
         )
 
         try:
