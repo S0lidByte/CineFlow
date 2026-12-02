@@ -1,5 +1,152 @@
 # Changelog
 
+## Unreleased
+
+### Bug Fixes
+
+* **cache:** detect LRU eviction shortfall when unprotected candidates cannot satisfy the byte deficit so prefetch writes under physical pressure are refused, and short-circuit zero-target eviction scans before locking the index.
+* **vfs:** skip concurrently unlinked child entries across both `getattr` (`ENOENT`) and synchronized `readdir_reply` validation under `_tree_lock`.
+* **stream:** interrupt a parallel prefetch batch when a foreground reservation lies outside its assigned chunks, draining unrelated speculative transfers and forcing a clean reconnect if the primary response was already read without advancing `current_read_position`.
+
+* **stream:** apply each handle's configured connection timeout to primary and speculative HTTP requests, so reused mount-scoped clients do not retain an older setting; preserve existing handles and other transport timeouts.
+
+* **realdebrid:** move per-file link correlation logs to TRACE; retain the per-torrent DEBUG summary to avoid flooding synchronous console logging during large pack polling.
+
+* **stream:** keep parallel prefetch running when a foreground reader is already served by the cache but has not released its reservation.
+* **stream:** resume background prefetch after the current forward batch satisfies an urgent read, without holding an HTTP permit while waiting.
+* **stream:** bound each primary HTTP chunk attempt by the configured chunk wait timeout, even when partial fragments keep arriving.
+* **stream:** apply the chunk wait timeout to speculative response bodies so a slow trickle cannot keep a prefetch worker occupied indefinitely.
+* **telemetry:** report the stream's configured prefetch worker count before its first upstream response.
+
+### Diagnostics
+
+* **settings:** document that tracemalloc changes require a backend restart; saving the value alone does not stop an active tracer.
+
+* **stream:** include effective prefetch workers and chunk wait timeout in each stream initialization trace to distinguish open-handle settings from later UI saves.
+
+* **stream:** time a bounded provider read by item ID without exposing the saved link or refreshing it, honoring forced environment DSN overrides when no settings file exists.
+
+## [1.52.13](https://github.com/S0lidByte/CineFlow/compare/v1.52.12...v1.52.13) (2026-12-02)
+
+
+### Bug Fixes
+
+* **downloader:** gate TV arc prefix to anime and reject sample-only movies ([#405](https://github.com/S0lidByte/CineFlow/issues/405)) ([dafb7c7](https://github.com/S0lidByte/CineFlow/commit/dafb7c7a75af8b2c9bf20e86af25b22dba808dfe))
+* **downloader:** scope ANIME_SPECIALS_PATTERN away from movies and fix RD premium check ([#406](https://github.com/S0lidByte/CineFlow/issues/406)) ([79f5bd9](https://github.com/S0lidByte/CineFlow/commit/79f5bd9cd90afbb63c9aa1d1e568506c74883344))
+* **scrape:** block substring alias bypass and enforce TV inner-file identity ([#404](https://github.com/S0lidByte/CineFlow/issues/404)) ([770be54](https://github.com/S0lidByte/CineFlow/commit/770be5439380057e199509fd9594ae3ae576ed98))
+* **scrape:** preserve queued uncached RD transfers and fix cached container check ([#402](https://github.com/S0lidByte/CineFlow/issues/402)) ([08a6c4c](https://github.com/S0lidByte/CineFlow/commit/08a6c4ccc5acae4aa28f0c22228442099689abe1))
+
+## [1.52.12](https://github.com/S0lidByte/CineFlow/compare/v1.52.11...v1.52.12) (2026-11-29)
+
+
+### Bug Fixes
+
+* **stream:** harden retry budget reset, mid-stream 503 recovery, and cache trim/fallback ([#400](https://github.com/S0lidByte/CineFlow/issues/400)) ([f4bdaf1](https://github.com/S0lidByte/CineFlow/commit/f4bdaf131cc32aeeadf3391571055c0953b84d63))
+
+## [1.52.11](https://github.com/S0lidByte/CineFlow/compare/v1.52.10...v1.52.11) (2026-11-28)
+
+
+### Bug Fixes
+
+* **streaming:** resolve backward pending demand deadlock, hot-demotion lock contention, and Trio-loop stalls ([#398](https://github.com/S0lidByte/CineFlow/issues/398)) ([638b59d](https://github.com/S0lidByte/CineFlow/commit/638b59d2497a933676447488ae2c07f5e1679877))
+
+## [1.52.10](https://github.com/S0lidByte/CineFlow/compare/v1.52.9...v1.52.10) (2026-11-27)
+
+
+### Bug Fixes
+
+* **stream:** harden cache demotion sharding, speculative timeouts, and span recovery ([#396](https://github.com/S0lidByte/CineFlow/issues/396)) ([b61a20d](https://github.com/S0lidByte/CineFlow/commit/b61a20d3e49ca92e8f829873675353b9836ea703))
+
+## [1.52.9](https://github.com/S0lidByte/CineFlow/compare/v1.52.8...v1.52.9) (2026-11-26)
+
+
+### Bug Fixes
+
+* **stream:** scale multi-worker parallel prefetch and remove hot-cache shard contention ([#394](https://github.com/S0lidByte/CineFlow/issues/394)) ([e0af868](https://github.com/S0lidByte/CineFlow/commit/e0af868a6aeee72cfd184ef1451ee7fceabcf040))
+
+## [1.52.8](https://github.com/S0lidByte/CineFlow/compare/v1.52.7...v1.52.8) (2026-11-25)
+
+
+### Bug Fixes
+
+* **stream:** tune FUSE sysfs readahead, fix cache warm cap, and unblock cache locks ([#392](https://github.com/S0lidByte/CineFlow/issues/392)) ([48fc3b8](https://github.com/S0lidByte/CineFlow/commit/48fc3b83ab850a73fa60a0b252d4c769cfafb477))
+
+## [1.52.7](https://github.com/S0lidByte/CineFlow/compare/v1.52.6...v1.52.7) (2026-11-25)
+
+
+### Bug Fixes
+
+* **stream:** eliminate HTTP/2 single-TCP bottleneck, pre-warm cache RAM, and track upstream throughput ([#390](https://github.com/S0lidByte/CineFlow/issues/390)) ([83f697d](https://github.com/S0lidByte/CineFlow/commit/83f697db1888d182c881f1b834b580765ec7c181))
+
+## [1.52.6](https://github.com/S0lidByte/CineFlow/compare/v1.52.5...v1.52.6) (2026-11-25)
+
+
+### Bug Fixes
+
+* **stream:** harden VFS readdir concurrency, LRU cache shortfall, and parallel prefetch recovery ([#388](https://github.com/S0lidByte/CineFlow/issues/388)) ([16d1e76](https://github.com/S0lidByte/CineFlow/commit/16d1e76feb6830588d158158e3085ba05d1e4fcd))
+
+## [1.52.5](https://github.com/S0lidByte/CineFlow/compare/v1.52.4...v1.52.5) (2026-11-23)
+
+
+### Bug Fixes
+
+* **stream:** bound stalled chunk recovery and keep prefetch moving ([#386](https://github.com/S0lidByte/CineFlow/issues/386)) ([c11e613](https://github.com/S0lidByte/CineFlow/commit/c11e6132f2a3bbe6a383b557f39d66899db6b597))
+
+## [1.52.3](https://github.com/S0lidByte/CineFlow/compare/v1.52.2...v1.52.3) (2026-11-22)
+
+
+### Bug Fixes
+
+* **stream:** preserve the first missing chunk on prefetch reconnect ([a6e23e1](https://github.com/S0lidByte/CineFlow/commit/a6e23e16800b8f1bfe2c395976cc2e6b7487667e))
+
+## [1.52.2](https://github.com/S0lidByte/CineFlow/compare/v1.52.1...v1.52.2) (2026-11-22)
+
+
+### Bug Fixes
+
+* **stream:** fence proactive transient delivery and sweep stale entries to prevent prefetch stalls ([855da58](https://github.com/S0lidByte/CineFlow/commit/855da5889452534852d59b36cb870f72a0eb93a6))
+
+## [1.52.1](https://github.com/S0lidByte/CineFlow/compare/v1.52.0...v1.52.1) (2026-11-21)
+
+
+### Bug Fixes
+
+* **stream:** expose on_put_latency property on Cache to eliminate static analysis private usage ([8a60e25](https://github.com/S0lidByte/CineFlow/commit/8a60e25b41f7a957ccefe57e4bcb075537e5efcb))
+* **stream:** protect hot-tier prefetch from warm watermark pressure and retain transient chunk delivery ([6f1b0bf](https://github.com/S0lidByte/CineFlow/commit/6f1b0bf5171d944a552aa3a28ee226bd43141137))
+
+## [1.52.0](https://github.com/S0lidByte/CineFlow/compare/v1.51.2...v1.52.0) (2026-11-21)
+
+
+### Features
+
+* **stream:** enforce HTTP/1.1 transport isolation for multi-worker prefetch and harden prefetch guidance ([593a244](https://github.com/S0lidByte/CineFlow/commit/593a244b8762885aa0730e2c63d030634a61c614))
+
+## [1.51.2](https://github.com/S0lidByte/CineFlow/compare/v1.51.1...v1.51.2) (2026-11-20)
+
+
+### Bug Fixes
+
+* **stream:** restore dynamic forward cluster stride tolerance to eliminate demuxing false seeks and prefetch aborts ([8bdb5d6](https://github.com/S0lidByte/CineFlow/commit/8bdb5d6b367b2eeed4a18d09a984670f3612a275))
+
+
+### Reverts
+
+* **stream:** restore 5MB forward demuxer stride tolerance to preserve discrete chunk seek semantics ([59979fc](https://github.com/S0lidByte/CineFlow/commit/59979fc3dc11933225eaacd75a7a4ce36e96d035))
+
+## [1.51.1](https://github.com/S0lidByte/CineFlow/compare/v1.51.0...v1.51.1) (2026-11-17)
+
+
+### Bug Fixes
+
+* **transfers:** ensure TV show state bubbling and unknown state handling during transfer ingestion ([ecc030a](https://github.com/S0lidByte/CineFlow/commit/ecc030a83134590062bb99e25ecc699a6c66abcd))
+
+## [1.51.0](https://github.com/S0lidByte/CineFlow/compare/v1.50.7...v1.51.0) (2026-11-17)
+
+
+### Features
+
+* **activity:** support TV show season and episode attachment for Real-Debrid transfers ([23723a9](https://github.com/S0lidByte/CineFlow/commit/23723a903f601eff4765af23bca4afff5380e206))
+
 ## [1.50.7](https://github.com/S0lidByte/CineFlow/compare/v1.50.6...v1.50.7) (2026-11-16)
 
 

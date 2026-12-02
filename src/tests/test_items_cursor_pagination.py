@@ -8,6 +8,7 @@ import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from cachetools import TTLCache
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
@@ -311,3 +312,62 @@ def test_invalid_cursor_handling(items_client):
         "Cursor sort key 'title' does not match requested sort 'date'"
         in res_mismatch.json()["detail"]
     )
+
+
+def test_items_count_cache_isolated_across_distinct_filters(items_client, monkeypatch):
+    """NEW-C2: Distinct search/states/type filters must never share _get_items_count_cache entries."""
+    fixed_cache: TTLCache[str, int] = TTLCache(maxsize=1024, ttl=5, timer=lambda: 0.0)
+    monkeypatch.setattr("routers.secure.items._get_items_count_cache", fixed_cache)
+    headers = _signed_bff_headers()
+
+    r_one = items_client.get("/api/v1/items?search=Movie%2001", headers=headers)
+    assert r_one.status_code == 200
+    assert r_one.json()["total_items"] == 1
+
+    r_all_search = items_client.get("/api/v1/items?search=Movie%20", headers=headers)
+    assert r_all_search.status_code == 200
+    assert r_all_search.json()["total_items"] == 15
+
+    r_none_search = items_client.get(
+        "/api/v1/items?search=DoesNotExist", headers=headers
+    )
+    assert r_none_search.status_code == 200
+    assert r_none_search.json()["total_items"] == 0
+
+    r_completed = items_client.get("/api/v1/items?states=Completed", headers=headers)
+    assert r_completed.status_code == 200
+    assert r_completed.json()["total_items"] == 15
+
+    r_failed = items_client.get("/api/v1/items?states=Failed", headers=headers)
+    assert r_failed.status_code == 200
+    assert r_failed.json()["total_items"] == 0
+
+    r_movies = items_client.get("/api/v1/items?type=movie", headers=headers)
+    assert r_movies.status_code == 200
+    assert r_movies.json()["total_items"] == 15
+
+    r_shows = items_client.get("/api/v1/items?type=show", headers=headers)
+    assert r_shows.status_code == 200
+    assert r_shows.json()["total_items"] == 0
+
+    r_anime_movies = items_client.get(
+        "/api/v1/items?type=movie&type=anime", headers=headers
+    )
+    assert r_anime_movies.status_code == 200
+    assert r_anime_movies.json()["total_items"] == 0
+
+    # Distinct LIKE pattern prefix counts must not collide
+    r_tens = items_client.get("/api/v1/items?search=Movie%201", headers=headers)
+    assert r_tens.status_code == 200
+    assert r_tens.json()["total_items"] == 6
+
+    # ID-prefixed searches must also create distinct cache keys across distinct IDs
+    r_tmdb_1 = items_client.get("/api/v1/items?search=tmdb_1", headers=headers)
+    assert r_tmdb_1.status_code == 200
+    assert r_tmdb_1.json()["total_items"] == 0
+
+    r_tmdb_999 = items_client.get("/api/v1/items?search=tmdb_999", headers=headers)
+    assert r_tmdb_999.status_code == 200
+    assert r_tmdb_999.json()["total_items"] == 0
+
+    assert len(fixed_cache) == 11

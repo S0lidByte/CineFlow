@@ -18,7 +18,7 @@ from sqlalchemy.pool import StaticPool
 
 from program.contracts.operation_ledger import OperationLedger, enqueue_operation
 from program.db.base_model import get_base_metadata
-from program.media.item import Episode, MediaEntry, MediaItem, Movie
+from program.media.item import Episode, MediaEntry, MediaItem, Movie, Season, Show
 from program.media.models import ActiveStream
 from program.media.state import States
 from program.media.stream import Stream
@@ -1543,6 +1543,113 @@ def test_poll_and_ingest_transfers_unseen_direct_lookup(api_client, monkeypatch)
     assert mock_downloader.start_manual_download.called
 
 
+def test_poll_and_ingest_transfers_unseen_episode_direct_lookup(
+    api_client, monkeypatch
+):
+    """Direct-polled unseen episode transfer must bubble status to parent season and top-parent show."""
+    client, session_factory = api_client
+    test_hash = "7777777777777777777777777777777777777777"
+    with session_factory() as session:
+        show = Show({"title": "Direct Poll Show", "year": 2023, "tvdb_id": 99881})
+        show.id = 850
+        show.last_state = States.Scraped
+        session.add(show)
+        session.flush()
+
+        season = Season({"number": 2, "title": "Season 2"})
+        season.id = 851
+        season.parent = show
+        season.last_state = States.Scraped
+        session.add(season)
+        session.flush()
+
+        episode = Episode({"number": 4, "title": "Episode 4"})
+        episode.id = 852
+        episode.parent = season
+        episode.last_state = States.Scraped
+        episode.active_stream = ActiveStream(
+            infohash=test_hash, id="rd-unseen-ep-4", is_external=True
+        )
+        session.add(episode)
+        session.commit()
+
+        enqueue_operation(
+            session=session,
+            operation_type="realdebrid.poll_transfer",
+            media_item_id=852,
+            payload={"torrent_id": "rd-unseen-ep-4", "infohash": test_hash},
+        )
+        session.commit()
+
+    mock_rd = MagicMock()
+    mock_rd.initialized = True
+    # 100 unrelated torrents so the episode transfer is not in the list
+    mock_rd.get_torrents.return_value = [
+        {
+            "id": f"unrelated-{i}",
+            "filename": f"Unrelated.Torrent.{i}.mkv",
+            "hash": f"{i:040d}",
+            "bytes": 1000000000,
+            "progress": 100.0,
+            "status": "downloaded",
+            "added": "2026-11-08T00:00:00.000Z",
+        }
+        for i in range(100)
+    ]
+
+    info = TorrentInfo(
+        id="rd-unseen-ep-4",
+        name="Direct.Poll.Show.S02E04.1080p.mkv",
+        status="downloaded",
+        bytes=2000000000,
+        progress=100.0,
+        infohash=test_hash,
+        files={},
+        links=["https://real-debrid.com/d/unseenep4"],
+    )
+    mock_rd.get_torrent_info.return_value = info
+    mock_rd._process_torrent.return_value = (None, "fallback", info)
+
+    mock_downloader = MagicMock()
+    mock_downloader.start_manual_download.return_value = True
+
+    monkeypatch.setattr(
+        "program.services.downloaders.realdebrid_transfers._get_rd_downloader",
+        lambda: mock_rd,
+    )
+    from kink import di
+
+    from program.program import Program
+
+    mock_program = MagicMock()
+    mock_program.services.downloader = mock_downloader
+    monkeypatch.setitem(di._services, Program, mock_program)
+
+    monkeypatch.setattr(
+        settings_manager.settings.downloaders.real_debrid, "enabled", True
+    )
+    monkeypatch.setattr(
+        settings_manager.settings.downloaders.real_debrid, "api_key", "rd_key"
+    )
+
+    response = client.post(
+        "/api/v1/operations/realdebrid/transfers/poll",
+        headers=_signed_bff_headers("platform:admin"),
+    )
+    assert response.status_code == 200
+    res_json = response.json()
+    assert res_json["ingested"] == 1
+
+    # Verify state bubbled to episode, season, and show
+    with session_factory() as session:
+        ep_db = session.get(Episode, 852)
+        season_db = session.get(Season, 851)
+        show_db = session.get(Show, 850)
+        assert ep_db.last_state == States.Downloaded
+        assert season_db.last_state == States.Downloaded
+        assert show_db.last_state == States.Downloaded
+
+
 def test_attach_completed_transfer_triggers_immediate_ingestion(
     api_client, monkeypatch
 ):
@@ -1988,3 +2095,236 @@ def test_attached_external_transfer_cannot_be_cancelled(api_client, monkeypatch)
     )
     assert cancel_resp.status_code == 403
     assert "cannot cancel unmanaged or external" in cancel_resp.json()["detail"].lower()
+
+
+def test_attach_transfer_to_tv_episode_success(api_client, monkeypatch):
+    """Attaching a transfer to a specific TV episode must validate season/episode and link."""
+    client, session_factory = api_client
+    test_hash = "8888888888888888888888888888888888888888"
+    with session_factory() as session:
+        show = Show({"title": "Severance", "year": 2022, "tvdb_id": 371980})
+        show.id = 810
+        session.add(show)
+        session.flush()
+
+        season = Season({"number": 1, "title": "Season 1"})
+        season.id = 811
+        season.parent = show
+        session.add(season)
+        session.flush()
+
+        episode = Episode({"number": 3, "title": "In Perpetuity"})
+        episode.id = 812
+        episode.parent = season
+        session.add(episode)
+        session.commit()
+
+    mock_rd = MagicMock()
+    mock_rd.initialized = True
+    info = TorrentInfo(
+        id="rd-ext-ep-3",
+        name="Severance.S01E03.1080p.WEB.H264.mkv",
+        status="downloading",
+        bytes=2000000000,
+        progress=45.0,
+        infohash=test_hash,
+        files={},
+        links=[],
+    )
+    mock_rd.get_torrent_info.return_value = info
+    mock_rd.get_torrents.return_value = []
+
+    monkeypatch.setattr(
+        "program.services.downloaders.realdebrid_transfers._get_rd_downloader",
+        lambda: mock_rd,
+    )
+    monkeypatch.setattr(
+        settings_manager.settings.downloaders.real_debrid, "enabled", True
+    )
+    monkeypatch.setattr(
+        settings_manager.settings.downloaders.real_debrid, "api_key", "rd_key"
+    )
+
+    response = client.post(
+        "/api/v1/operations/realdebrid/transfers/rd-ext-ep-3/attach",
+        json={"media_item_id": 812},
+        headers=_signed_bff_headers("platform:admin"),
+    )
+    assert response.status_code == 200
+    res = response.json()
+    assert res["success"] is True
+    assert "attached to" in res["message"].lower()
+
+    with session_factory() as session:
+        ep = session.get(Episode, 812)
+        assert ep is not None
+        assert ep.active_stream is not None
+        assert ep.active_stream.id == "rd-ext-ep-3"
+        assert ep.active_stream.infohash == test_hash
+
+
+def test_attach_transfer_to_tv_episode_mismatch_rejected(api_client, monkeypatch):
+    """Mismatched episode number between torrent and selected Episode item must return 400."""
+    client, session_factory = api_client
+    test_hash = "9999999999999999999999999999999999999999"
+    with session_factory() as session:
+        show = Show({"title": "Severance", "year": 2022, "tvdb_id": 371980})
+        show.id = 820
+        session.add(show)
+        session.flush()
+
+        season = Season({"number": 1, "title": "Season 1"})
+        season.id = 821
+        season.parent = show
+        session.add(season)
+        session.flush()
+
+        episode = Episode({"number": 3, "title": "In Perpetuity"})
+        episode.id = 822
+        episode.parent = season
+        session.add(episode)
+        session.commit()
+
+    mock_rd = MagicMock()
+    mock_rd.initialized = True
+    info = TorrentInfo(
+        id="rd-ext-ep-5",
+        name="Severance.S01E05.1080p.WEB.H264.mkv",
+        status="downloading",
+        bytes=2000000000,
+        progress=45.0,
+        infohash=test_hash,
+        files={},
+        links=[],
+    )
+    mock_rd.get_torrent_info.return_value = info
+
+    monkeypatch.setattr(
+        "program.services.downloaders.realdebrid_transfers._get_rd_downloader",
+        lambda: mock_rd,
+    )
+    monkeypatch.setattr(
+        settings_manager.settings.downloaders.real_debrid, "enabled", True
+    )
+    monkeypatch.setattr(
+        settings_manager.settings.downloaders.real_debrid, "api_key", "rd_key"
+    )
+
+    response = client.post(
+        "/api/v1/operations/realdebrid/transfers/rd-ext-ep-5/attach",
+        json={"media_item_id": 822},
+        headers=_signed_bff_headers("platform:admin"),
+    )
+    assert response.status_code == 400
+    assert (
+        "torrent episodes ([5]) do not match episode #3"
+        in response.json()["detail"].lower()
+    )
+
+
+def test_cancel_older_transfer_preserves_newer_transfer_poll_operation(
+    api_client, monkeypatch
+):
+    """Cancelling an older transfer must not cancel a newer transfer's poll operation or active_stream."""
+    client, session_factory = api_client
+    shared_hash = "e" * 40
+
+    with session_factory() as session:
+        movie = Movie(
+            {
+                "title": "Dual Transfer Movie",
+                "year": 2026,
+                "aired_at": datetime(2026, 1, 1, tzinfo=UTC),
+            }
+        )
+        movie.id = 823
+        movie.last_state = States.Scraped
+        movie.active_stream = ActiveStream(infohash=shared_hash, id="rd-new-2")
+        session.add(movie)
+        session.flush()
+
+        old_op = enqueue_operation(
+            session=session,
+            operation_type="realdebrid.poll_transfer",
+            media_item_id=823,
+            payload={"torrent_id": "rd-old-1", "infohash": shared_hash},
+        )
+        new_op = enqueue_operation(
+            session=session,
+            operation_type="realdebrid.poll_transfer",
+            media_item_id=823,
+            payload={"torrent_id": "rd-new-2", "infohash": shared_hash},
+        )
+        session.commit()
+        old_op_id = old_op.id
+        new_op_id = new_op.id
+
+    mock_rd = MagicMock()
+    mock_rd.initialized = True
+    mock_rd.get_torrent_info.return_value = TorrentInfo(
+        id="rd-old-1",
+        name="Dual.Transfer.Movie.2026.mkv",
+        status="downloading",
+        infohash=shared_hash,
+        bytes=4_000_000_000,
+        created_at=datetime.now(UTC),
+        alternative_filename="Dual.Transfer.Movie.2026.mkv",
+        progress=10.0,
+        files={},
+        links=[],
+    )
+    mock_rd.get_torrents.return_value = [
+        {
+            "id": "rd-old-1",
+            "filename": "Dual.Transfer.Movie.2026.mkv",
+            "hash": shared_hash,
+            "bytes": 4_000_000_000,
+            "progress": 10.0,
+            "status": "downloading",
+            "added": "2026-12-01T12:00:00.000Z",
+        },
+        {
+            "id": "rd-new-2",
+            "filename": "Dual.Transfer.Movie.2026.mkv",
+            "hash": shared_hash,
+            "bytes": 4_000_000_000,
+            "progress": 50.0,
+            "status": "downloading",
+            "added": "2026-12-01T12:05:00.000Z",
+        },
+    ]
+    mock_rd.get_active_count.return_value = {"nb": 2, "limit": 20}
+
+    monkeypatch.setattr(
+        "program.services.downloaders.realdebrid_transfers._get_rd_downloader",
+        lambda: mock_rd,
+    )
+    monkeypatch.setattr(
+        settings_manager.settings.downloaders.real_debrid, "enabled", True
+    )
+    monkeypatch.setattr(
+        settings_manager.settings.downloaders.real_debrid, "api_key", "rd_key"
+    )
+
+    response = client.post(
+        "/api/v1/operations/realdebrid/transfers/rd-old-1/cancel",
+        headers=_signed_bff_headers("platform:admin"),
+    )
+    assert response.status_code == 200, response.text
+    mock_rd.delete_torrent.assert_called_once_with("rd-old-1")
+
+    with session_factory() as session:
+        old_op_db = session.get(OperationLedger, old_op_id)
+        new_op_db = session.get(OperationLedger, new_op_id)
+        assert old_op_db is not None
+        assert old_op_db.status == "failed"
+        assert old_op_db.error_classification == "CANCELLED"
+
+        assert new_op_db is not None
+        assert new_op_db.status == "pending"
+        assert new_op_db.error_classification is None
+
+        movie_db = session.get(Movie, 823)
+        assert movie_db is not None
+        assert movie_db.active_stream is not None
+        assert movie_db.active_stream.id == "rd-new-2"
