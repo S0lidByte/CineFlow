@@ -10,7 +10,7 @@ default_install_hook_types:
 repos:
   # Using this mirror lets us use mypyc-compiled black, which is about 2x faster
   - repo: https://github.com/psf/black-pre-commit-mirror
-    rev: 25.9.0
+    rev: 26.10.1
     hooks:
       - id: black
         # It is recommended to specify the latest version of Python

@@ -103,6 +103,7 @@ build-backend = "hatchling.build"
 
 [tool.isort]
 profile = "black"
+known_third_party = ["alembic"]
 
 [tool.black]
 line-length = 88

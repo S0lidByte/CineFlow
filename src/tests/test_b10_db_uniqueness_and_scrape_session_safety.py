@@ -7,17 +7,16 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import alembic.command
+import alembic.config
 import pytest
-from alembic.config import Config
 from fastapi import HTTPException
-from sqlalchemy import create_engine, select, text
-from sqlalchemy import inspect as sa_inspect
+from sqlalchemy import create_engine, inspect, select, text
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy.schema import CreateIndex
 
-from alembic import command
 from program.db.base_model import get_base_metadata
 from program.media.item import Episode, MediaItem, Movie, Season, Show
 from program.media.state import States
@@ -37,9 +36,9 @@ def temp_sqlite_db():
             pass
 
 
-def _alembic_cfg(db_url: str) -> Config:
+def _alembic_cfg(db_url: str) -> alembic.config.Config:
     backend_src = Path(__file__).resolve().parent.parent
-    cfg = Config(str(backend_src / "alembic.ini"))
+    cfg = alembic.config.Config(str(backend_src / "alembic.ini"))
     cfg.set_main_option("script_location", str(backend_src / "alembic"))
     cfg.set_main_option("sqlalchemy.url", db_url)
     return cfg
@@ -62,7 +61,7 @@ def test_b10_alembic_upgrade_dedups_and_enforces_partial_unique_indexes(
             conn.execute(text(f"DROP INDEX IF EXISTS {idx_name}"))
 
     cfg = _alembic_cfg(db_url)
-    command.stamp(cfg, "a7b2c3d4e5f6")
+    alembic.command.stamp(cfg, "a7b2c3d4e5f6")
 
     # Insert pre-existing duplicate rows + legitimate shared-TMDB movie/show pair
     with Session(engine) as s:
@@ -84,7 +83,7 @@ def test_b10_alembic_upgrade_dedups_and_enforces_partial_unique_indexes(
         s.commit()
 
     # Run upgrade to head (must succeed without IntegrityError!)
-    command.upgrade(cfg, "head")
+    alembic.command.upgrade(cfg, "head")
 
     with Session(engine) as s:
         movies = list(s.scalars(select(Movie)))
@@ -108,14 +107,12 @@ def test_b10_alembic_upgrade_dedups_and_enforces_partial_unique_indexes(
         s.commit()
 
     # Verify downgrade + re-upgrade cycle cleanly drops and restores indexes
-    command.downgrade(cfg, "a7b2c3d4e5f6")
-    idx_after_down = {
-        idx["name"] for idx in sa_inspect(engine).get_indexes("MediaItem")
-    }
+    alembic.command.downgrade(cfg, "a7b2c3d4e5f6")
+    idx_after_down = {idx["name"] for idx in inspect(engine).get_indexes("MediaItem")}
     assert "ux_mediaitem_type_tmdb_id" not in idx_after_down
 
-    command.upgrade(cfg, "head")
-    idx_after_up = {idx["name"] for idx in sa_inspect(engine).get_indexes("MediaItem")}
+    alembic.command.upgrade(cfg, "head")
+    idx_after_up = {idx["name"] for idx in inspect(engine).get_indexes("MediaItem")}
     assert {
         "ux_mediaitem_type_tmdb_id",
         "ux_mediaitem_type_tvdb_id",
@@ -276,7 +273,7 @@ def test_b10_scrape_item_sync_returns_404_and_expunges_before_scrape():
     mock_scraper.initialized_services = []
 
     def _fake_scrape(item, manual=True, funnel=None):
-        seen_detached.append(sa_inspect(item).detached)
+        seen_detached.append(inspect(item).detached)
         return {}
 
     mock_scraper.scrape.side_effect = _fake_scrape
@@ -317,7 +314,7 @@ async def test_b10_auto_scrape_detaches_show_before_worker_and_persists_new_seas
     mock_tvdb_indexer = MagicMock()
 
     def _update_show(detached_show):
-        worker_detached.append(sa_inspect(detached_show).detached)
+        worker_detached.append(inspect(detached_show).detached)
         new_season = Season({"number": 1})
         detached_show.add_season(new_season)
         return True
