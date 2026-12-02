@@ -677,7 +677,11 @@ def resolve_media_item(
     if not item and (tmdb_id or tvdb_id or imdb_id):
         try:
             item = db_functions.get_item_by_external_id(
-                imdb_id=imdb_id, tvdb_id=tvdb_id, tmdb_id=tmdb_id, session=session
+                imdb_id=imdb_id,
+                tvdb_id=tvdb_id,
+                tmdb_id=tmdb_id,
+                session=session,
+                media_type=media_type,
             )
         except ValueError:
             pass
@@ -956,15 +960,25 @@ def scrape_item(
         item = resolve_media_item(
             session, item_id, tmdb_id, tvdb_id, imdb_id, target_media_type
         )
-        assert item
+        if not item:
+            raise HTTPException(status_code=404, detail="Item not found")
+
+        existing_streams = list(item.streams)
+        blacklisted_streams = list(item.blacklisted_streams)
         apply_custom_params(item)
         overrides = build_scrape_overrides(for_anime=item_uses_anime_ranking(item))
+
+        # Detach item from session before scraper threads inspect/filter it
+        try:
+            session.expunge(item)
+        except InvalidRequestError:
+            pass
 
         with settings_manager.override(**overrides):
             funnel = ScrapeFunnelStats()
             streams = scraper.scrape(item, manual=True, funnel=funnel)
             funnel.classify_ranked_against_item(
-                streams, item.streams, item.blacklisted_streams
+                streams, existing_streams, blacklisted_streams
             )
             funnel_summary = funnel.to_summary(
                 item_id=getattr(item, "id", None),
@@ -1169,18 +1183,14 @@ async def start_manual_session(
                     )
 
                 # Requirement 5: Prevent submission when Real-Debrid service is in cooldown or circuit breaker
-                cooldowns: Any = getattr(
-                    downloader, "_service_cooldowns", None
-                )  # pyright: ignore[reportPrivateUsage]
+                cooldowns_attr = "_service_cooldowns"
+                cooldowns: Any = getattr(downloader, cooldowns_attr, None)
                 if isinstance(cooldowns, dict):
                     cd = cast(datetime | None, cooldowns.get(rd_service.key))
-                    if cd and cd > datetime.now():
-                        retry_seconds: float = (
-                            cd - datetime.now()
-                        ).total_seconds()  # pyright: ignore[reportUnknownVariableType]
-                        retry_int = int(
-                            math.ceil(retry_seconds)
-                        )  # pyright: ignore[reportUnknownArgumentType]
+                    now = datetime.now()
+                    if cd and cd > now:
+                        retry_seconds = float((cd - now).total_seconds())
+                        retry_int = int(math.ceil(retry_seconds))
                         headers: dict[str, str] = {"Retry-After": str(retry_int)}
                         raise HTTPException(
                             status_code=503,
@@ -1568,21 +1578,31 @@ async def session_action(
             # Ensure attached to session
             item = session.merge(item)
 
-            # Extract selected file IDs and active seasons from payload
+            # Extract selected file IDs, filenames, overrides, and active seasons from payload
             file_ids = list[int]()
+            selected_filenames = set[str]()
+            file_overrides: dict[tuple[int | None, str], list[tuple[int, int]]] = {}
             active_seasons = set[int]()
 
             if isinstance(data, DebridFile):
-                if data.file_id:
+                if data.file_id is not None:
                     file_ids.append(data.file_id)
+                if data.filename:
+                    selected_filenames.add(data.filename)
             else:
-                # Extract file IDs and Season numbers
+                # Extract file IDs, overrides, and Season numbers
                 root_data = data.root
                 for season_num, episodes in root_data.items():
                     active_seasons.add(season_num)
-                    for ep_data in episodes.values():
-                        if ep_data.file_id:
+                    for episode_num, ep_data in episodes.items():
+                        if ep_data.file_id is not None:
                             file_ids.append(ep_data.file_id)
+                        if ep_data.filename:
+                            selected_filenames.add(ep_data.filename)
+                            key = (ep_data.file_id, ep_data.filename)
+                            file_overrides.setdefault(key, []).append(
+                                (season_num, episode_num)
+                            )
 
             # Construct synthetic Stream object for the downloader
             # We use RTN to parse the release title to satisfy Stream requirements
@@ -1617,6 +1637,8 @@ async def session_action(
                 stream=stream,
                 service=session_service,  # Use service selected in session
                 file_ids=file_ids,
+                selected_filenames=selected_filenames,
+                file_overrides=file_overrides or None,
             )
 
             if not success:
@@ -1851,25 +1873,32 @@ async def auto_scrape(
                     assert riven.services and riven.services.indexer
                     tvdb_indexer = riven.services.indexer.tvdb_indexer
 
-                    # Track which seasons exist before sync
+                    # Track existing seasons and detach item before worker thread mutation
                     existing_season_numbers_before = {s.number for s in item.seasons}
+                    for s_obj in item.seasons:
+                        _ = list(s_obj.episodes)
+                    try:
+                        session.expunge(item)
+                    except InvalidRequestError:
+                        pass
 
-                    # Run the metadata update synchronously (TVDB API calls are fast ~1s)
-                    # Use no_autoflush to prevent premature flush of transient objects
-                    with session.no_autoflush:
-                        success = await asyncio.to_thread(
-                            tvdb_indexer._update_show_metadata,  # type: ignore[reportPrivateUsage]
-                            item,
-                        )
+                    success = await asyncio.to_thread(
+                        tvdb_indexer._update_show_metadata,  # type: ignore[reportPrivateUsage]
+                        item,
+                    )
 
                     if success:
-                        # Explicitly add any new seasons and their episodes to the session
-                        # because SQLAlchemy cascade may not reliably add transient children
-                        for season_obj in item.seasons:
-                            if season_obj.number not in existing_season_numbers_before:
-                                session.add(season_obj)
-                                for ep in season_obj.episodes:
-                                    session.add(ep)
+                        # Add newly discovered transient seasons/episodes before merging scalar changes
+                        with session.no_autoflush:
+                            for season_obj in item.seasons:
+                                if (
+                                    season_obj.number
+                                    not in existing_season_numbers_before
+                                ):
+                                    session.add(season_obj)
+                                    for ep in season_obj.episodes:
+                                        session.add(ep)
+                            session.merge(item)
 
                         session.commit()
                         logger.info(f"On-demand sync completed for {item.log_string}")

@@ -94,21 +94,12 @@ class Jackett(ScraperService[JackettConfig]):
         try:
             return self.scrape(item)
         except Exception as e:
+            self._reraise_if_rate_limit(e, "Jackett")
             norm_err = normalize_provider_error(e, provider_name="Jackett")
             if isinstance(norm_err, ProviderRateLimitError):
-                from requests import HTTPError
-
                 from program.utils.exceptions import RateLimitError
 
-                retry_after = (
-                    e.response.headers.get("Retry-After")
-                    if isinstance(e, HTTPError) and e.response is not None
-                    else None
-                )
-                raise RateLimitError(
-                    "Jackett rate limit exceeded",
-                    retry_after=int(retry_after) if retry_after else None,
-                ) from e
+                raise RateLimitError("Jackett rate limit exceeded") from e
 
             logger.error(f"{norm_err} for {item.log_string}")
 
@@ -129,7 +120,7 @@ class Jackett(ScraperService[JackettConfig]):
         response = self.session.get(response, timeout=self.settings.timeout)
 
         if not response.ok:
-            return torrents
+            self._raise_for_http_error(response, "Jackett")
 
         data = JackettScrapeResponse.model_validate(response.json())
 

@@ -27,6 +27,7 @@ from program.services.scrapers.torrentio import Torrentio
 from program.services.scrapers.zilean import Zilean
 from program.settings import settings_manager
 from program.settings.models import Observable, ScraperModel
+from program.utils.exceptions import RateLimitError
 
 DEFAULT_MAX_FAILED_ATTEMPTS = 10
 
@@ -181,10 +182,17 @@ class Scraping(Runner[ScraperModel, ScraperService[Observable]]):
                 executor.submit(run_service, service, item): service.key
                 for service in self.initialized_services
             }
+            rate_limit_error: RateLimitError | None = None
 
             for future in as_completed(futures):
                 try:
                     future.result()
+                except RateLimitError as e:
+                    if rate_limit_error is None:
+                        rate_limit_error = e
+                    logger.warning(
+                        f"Rate limit hit while running service {futures[future]}: {e}"
+                    )
                 except Exception as e:
                     logger.error(
                         f"Exception occurred while running service {futures[future]}: {e}"
@@ -194,6 +202,8 @@ class Scraping(Runner[ScraperModel, ScraperService[Observable]]):
             funnel.found = len(results)
 
         if not results:
+            if rate_limit_error is not None:
+                raise rate_limit_error
             logger.log("NOT_FOUND", f"No streams to process for {item.log_string}")
             return {}
 

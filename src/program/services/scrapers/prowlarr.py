@@ -6,13 +6,14 @@ import time
 from datetime import datetime, timedelta, timezone
 
 from loguru import logger
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from requests import ReadTimeout, RequestException
 
 from program.media.item import Episode, MediaItem, Movie, Season, Show
 from program.services.scrapers.base import ScraperService
 from program.settings import settings_manager
 from program.settings.models import ProwlarrConfig
+from program.utils.exceptions import RateLimitError
 from program.utils.request import SmartSession
 from program.utils.title_normalizer import sanitize_search_query_title
 from program.utils.torrent import extract_infohash, normalize_infohash
@@ -396,24 +397,7 @@ class Prowlarr(ScraperService[ProwlarrConfig]):
         try:
             return self.scrape(item)
         except Exception as e:
-            from requests import HTTPError
-
-            if (
-                isinstance(e, HTTPError)
-                and e.response is not None
-                and e.response.status_code == 429
-            ):
-                from program.utils.exceptions import RateLimitError
-
-                retry_after = e.response.headers.get("Retry-After")
-                raise RateLimitError(
-                    "Prowlarr rate limit exceeded",
-                    retry_after=int(retry_after) if retry_after else None,
-                )
-            if "rate limit" in str(e).lower() or "429" in str(e):
-                from program.utils.exceptions import RateLimitError
-
-                raise RateLimitError("Prowlarr rate limit exceeded")
+            self._reraise_if_rate_limit(e, "Prowlarr")
             if isinstance(e, RequestException):
                 logger.error(f"Prowlarr request exception: {e}")
             else:
@@ -445,6 +429,8 @@ class Prowlarr(ScraperService[ProwlarrConfig]):
             for indexer in indexers
         }
 
+        rate_limit_error: RateLimitError | None = None
+
         try:
             for future in concurrent.futures.as_completed(
                 future_to_indexer, timeout=self.timeout
@@ -452,6 +438,10 @@ class Prowlarr(ScraperService[ProwlarrConfig]):
                 indexer = future_to_indexer[future]
                 try:
                     torrents.update(future.result())
+                except RateLimitError as e:
+                    if rate_limit_error is None:
+                        rate_limit_error = e
+                    logger.warning(f"Indexer {indexer.name} rate limited: {e}")
                 except Exception as e:
                     logger.error(f"Error processing indexer {indexer.name}: {e}")
         except concurrent.futures.TimeoutError:
@@ -463,6 +453,9 @@ class Prowlarr(ScraperService[ProwlarrConfig]):
                     logger.debug(f"Timeout for indexer {indexer.name}, skipping.")
             # Do not wait on network calls that have passed their useful deadline.
             executor.shutdown(wait=False, cancel_futures=True)
+
+        if not torrents and rate_limit_error is not None:
+            raise rate_limit_error
 
         elapsed = time.monotonic() - start_time
 
@@ -616,9 +609,24 @@ class Prowlarr(ScraperService[ProwlarrConfig]):
         )
 
         if not response.ok:
-            data = ScrapeErrorResponse.model_validate(response.json())
+            if response.status_code == 429:
+                raise RateLimitError(
+                    f"Prowlarr indexer {indexer.name} rate limit exceeded",
+                    retry_after=self.parse_retry_after(
+                        response.headers.get("Retry-After")
+                    ),
+                )
 
-            message = data.message or "Unknown error"
+            parsed_error: ScrapeErrorResponse | None = None
+            try:
+                parsed_error = ScrapeErrorResponse.model_validate(response.json())
+            except (ValueError, ValidationError):
+                logger.warning(
+                    f"Non-JSON HTTP {response.status_code} from indexer {indexer.name}; keeping indexer enabled"
+                )
+                return {}
+
+            message = parsed_error.message or "Unknown error"
 
             logger.debug(
                 f"Failed to scrape {indexer.name}: [{response.status_code}] {message}"
@@ -633,7 +641,11 @@ class Prowlarr(ScraperService[ProwlarrConfig]):
 
             return {}
 
-        data = ScrapeResponse.model_validate({"items": response.json()}).items
+        try:
+            data = ScrapeResponse.model_validate({"items": response.json()}).items
+        except (ValueError, ValidationError) as e:
+            logger.warning(f"Invalid Prowlarr response from {indexer.name}: {e}")
+            return {}
         streams = dict[str, str]()
 
         # List of (torrent, title) tuples that need URL fetching
