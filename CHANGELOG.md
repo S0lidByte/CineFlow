@@ -26,6 +26,16 @@
 
 * **stream:** time a bounded provider read by item ID without exposing the saved link or refreshing it, honoring forced environment DSN overrides when no settings file exists.
 
+## [1.52.13](https://github.com/S0lidByte/CineFlow/compare/v1.52.12...v1.52.13) (2026-12-02)
+
+
+### Bug Fixes
+
+* **downloader:** gate TV arc prefix to anime and reject sample-only movies ([#405](https://github.com/S0lidByte/CineFlow/issues/405)) ([dafb7c7](https://github.com/S0lidByte/CineFlow/commit/dafb7c7a75af8b2c9bf20e86af25b22dba808dfe))
+* **downloader:** scope ANIME_SPECIALS_PATTERN away from movies and fix RD premium check ([#406](https://github.com/S0lidByte/CineFlow/issues/406)) ([79f5bd9](https://github.com/S0lidByte/CineFlow/commit/79f5bd9cd90afbb63c9aa1d1e568506c74883344))
+* **scrape:** block substring alias bypass and enforce TV inner-file identity ([#404](https://github.com/S0lidByte/CineFlow/issues/404)) ([770be54](https://github.com/S0lidByte/CineFlow/commit/770be5439380057e199509fd9594ae3ae576ed98))
+* **scrape:** preserve queued uncached RD transfers and fix cached container check ([#402](https://github.com/S0lidByte/CineFlow/issues/402)) ([08a6c4c](https://github.com/S0lidByte/CineFlow/commit/08a6c4ccc5acae4aa28f0c22228442099689abe1))
+
 ## [1.52.12](https://github.com/S0lidByte/CineFlow/compare/v1.52.11...v1.52.12) (2026-11-29)
 
 
