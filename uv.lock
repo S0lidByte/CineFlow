@@ -1558,7 +1558,7 @@ wheels = [
 
 [[package]]
 name = "riven"
-version = "1.52.13"
+version = "1.52.14"
 source = { virtual = "." }
 default-groups = ["dev", "test"]
 dependencies = [

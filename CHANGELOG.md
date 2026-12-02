@@ -26,6 +26,18 @@
 
 * **stream:** time a bounded provider read by item ID without exposing the saved link or refreshing it, honoring forced environment DSN overrides when no settings file exists.
 
+## [1.52.14](https://github.com/S0lidByte/CineFlow/compare/v1.52.13...v1.52.14) (2026-12-02)
+
+
+### Bug Fixes
+
+* **backend:** fix items count cache key collision and non-fatal TVDB startup ([#407](https://github.com/S0lidByte/CineFlow/issues/407)) ([9ee279c](https://github.com/S0lidByte/CineFlow/commit/9ee279c856f690bf7293fa968380283ee4812fea))
+* **content:** harden Listrr, MDBList, Trakt, and Overseerr ingestion and ID deduplication ([#410](https://github.com/S0lidByte/CineFlow/issues/410)) ([66347e6](https://github.com/S0lidByte/CineFlow/commit/66347e6c2fe90a93348b9e31c3f41421a913f817))
+* **db:** enforce partial unique IDs and isolate scrape session threads ([#412](https://github.com/S0lidByte/CineFlow/issues/412)) ([76ea0cc](https://github.com/S0lidByte/CineFlow/commit/76ea0ccdb52be86331003c3d072ba2edc4dc8a4b))
+* **indexer:** route TMDB-only shows to TVDB and harden episode lookup ([#409](https://github.com/S0lidByte/CineFlow/issues/409)) ([c837ac5](https://github.com/S0lidByte/CineFlow/commit/c837ac506c066bc8b17080febcd98d520e0874cf))
+* **scrapers:** propagate rate limits and validate only aired episodes in packs ([#411](https://github.com/S0lidByte/CineFlow/issues/411)) ([df768ae](https://github.com/S0lidByte/CineFlow/commit/df768ae7c2b89d892918d2d7fc262390ef5178ec))
+* **tests:** make timeout monitor stress test deterministic and align formatters ([#413](https://github.com/S0lidByte/CineFlow/issues/413)) ([d7892a4](https://github.com/S0lidByte/CineFlow/commit/d7892a4a520894afd574bcb673bc3fb964aef97a))
+
 ## [1.52.13](https://github.com/S0lidByte/CineFlow/compare/v1.52.12...v1.52.13) (2026-12-02)
 
 

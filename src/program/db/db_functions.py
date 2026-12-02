@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session, joinedload, lazyload, selectinload
 from program.core.runner import MediaItemGenerator
 from program.db.base_model import get_base_metadata
 from program.media.state import States
+from program.utils import root_dir
 from program.utils.logging import logger
 
 from .db import db, db_session
@@ -77,21 +78,45 @@ def get_item_by_id(
         return item
 
 
+def _tmdb_match_clause(
+    media_item_cls: type[Any], tmdb_id: str, item_type: str | None
+) -> Any:
+    """Scope TMDB ID queries by media namespace so movie and TV IDs do not collide."""
+    from sqlalchemy import and_
+
+    tmdb_id_str = str(tmdb_id)
+    if item_type == "movie":
+        return and_(
+            media_item_cls.tmdb_id == tmdb_id_str,
+            media_item_cls.type == "movie",
+        )
+    if item_type in ("tv", "show", "season", "episode"):
+        return and_(
+            media_item_cls.tmdb_id == tmdb_id_str,
+            media_item_cls.type.in_(["show", "season", "episode"]),
+        )
+    return media_item_cls.tmdb_id == tmdb_id_str
+
+
 def get_item_by_external_id(
     imdb_id: str | None = None,
     tvdb_id: str | None = None,
     tmdb_id: str | None = None,
     session: Session | None = None,
+    media_type: str | None = None,
 ) -> "MediaItem | None":
     """
     Retrieve a movie or show by one of its external identifiers.
 
     If a matching show is returned, its seasons and episodes are also loaded. At least one of `imdb_id`, `tvdb_id`, or `tmdb_id` must be provided.
+    When `media_type` is supplied (`"movie"`, `"tv"`, `"show"`), matching is scoped to that media namespace so shared movie/TV TMDB IDs remain unambiguous.
 
     Parameters:
         imdb_id (str | None): IMDb identifier to match.
         tvdb_id (str | None): TVDB identifier to match.
         tmdb_id (str | None): TMDB identifier to match.
+        session (Session | None): Optional SQLAlchemy session to reuse.
+        media_type (str | None): Optional media type scope (`"movie"`, `"tv"`, `"show"`).
 
     Returns:
         MediaItem: The matched movie or show, or `None` if no match is found.
@@ -110,7 +135,7 @@ def get_item_by_external_id(
         conditions.append(MediaItem.tvdb_id == tvdb_id)
 
     if tmdb_id:
-        conditions.append(MediaItem.tmdb_id == tmdb_id)
+        conditions.append(_tmdb_match_clause(MediaItem, tmdb_id, media_type))
 
     if not conditions:
         raise ValueError("At least one external ID must be provided")
@@ -122,8 +147,12 @@ def get_item_by_external_id(
             .where(MediaItem.type.in_(["movie", "show"]))
             .where(or_(*conditions))
         )
+        if media_type == "movie":
+            query = query.where(MediaItem.type == "movie")
+        elif media_type in ("tv", "show"):
+            query = query.where(MediaItem.type == "show")
 
-        item = _s.execute(query).unique().scalar_one_or_none()
+        item = _s.execute(query.order_by(MediaItem.id)).unique().scalars().first()
 
         if item:
             _s.expunge(item)
@@ -137,11 +166,14 @@ def item_exists_by_any_id(
     tmdb_id: str | None = None,
     imdb_id: str | None = None,
     session: Session | None = None,
+    item_type: str | None = None,
 ) -> bool:
     """
     Check whether any provided identifier corresponds to an existing MediaItem.
 
     At least one of `item_id`, `tvdb_id`, `tmdb_id`, or `imdb_id` must be supplied; otherwise a ValueError is raised.
+    When `item_type` is `"movie"` or a TV type (`"show"`, `"season"`, `"episode"`), `tmdb_id` matching is scoped
+    to that TMDB namespace because TMDB movie and TV IDs are independent sequences.
 
     Returns:
         `true` if at least one matching MediaItem exists, `false` otherwise.
@@ -164,7 +196,7 @@ def item_exists_by_any_id(
         clauses.append(MediaItem.tvdb_id == str(tvdb_id))
 
     if tmdb_id is not None:
-        clauses.append(MediaItem.tmdb_id == str(tmdb_id))
+        clauses.append(_tmdb_match_clause(MediaItem, str(tmdb_id), item_type))
 
     if imdb_id is not None:
         clauses.append(MediaItem.imdb_id == str(imdb_id))
@@ -601,6 +633,7 @@ def run_thread_with_db_item(
                     tmdb_id=indexed_item.tmdb_id,
                     imdb_id=indexed_item.imdb_id,
                     session=session,
+                    item_type=indexed_item.type,
                 ):
                     logger.debug(
                         f"Item with ID {indexed_item.id} already exists, skipping save"
@@ -608,9 +641,29 @@ def run_thread_with_db_item(
 
                     return indexed_item.id
 
+                def _is_unique_violation(exc: IntegrityError) -> bool:
+                    pgcode = getattr(exc.orig, "pgcode", None)
+                    if pgcode == "23505":
+                        return True
+                    err_text = str(exc).lower()
+                    return (
+                        "unique constraint" in err_text or "duplicate key" in err_text
+                    )
+
                 indexed_item.store_state()
 
                 session.add(indexed_item)
+                try:
+                    # Flush before outbox enqueue so indexed_item.id is populated and unique races abort early
+                    session.flush()
+                except IntegrityError as e:
+                    if _is_unique_violation(e):
+                        logger.debug(
+                            f"Item ({indexed_item.log_string}) already exists during flush, skipping"
+                        )
+                        session.rollback()
+                        return None
+                    raise
 
                 if not cancellation_event.is_set():
                     try:
@@ -634,7 +687,7 @@ def run_thread_with_db_item(
                     try:
                         session.commit()
                     except IntegrityError as e:
-                        if "duplicate key value violates unique constraint" in str(e):
+                        if _is_unique_violation(e):
                             logger.debug(
                                 f"Item with ID {event.item_id} was added by another process, skipping"
                             )
@@ -679,16 +732,13 @@ def hard_reset_database() -> None:
         try:
             # Terminate existing connections for PostgreSQL
             if db.engine.name == "postgresql":
-                connection.execute(
-                    text(
-                        """
-                            SELECT pg_terminate_backend(pid)
-                            FROM pg_stat_activity
-                            WHERE datname = current_database()
-                            AND pid <> pg_backend_pid()
-                        """
-                    )
-                )
+                terminate_sql = """
+                    SELECT pg_terminate_backend(pid)
+                    FROM pg_stat_activity
+                    WHERE datname = current_database()
+                    AND pid <> pg_backend_pid()
+                """
+                connection.execute(text(terminate_sql))
 
                 # Drop and recreate schema
                 connection.execute(text("DROP SCHEMA public CASCADE"))
@@ -737,8 +787,6 @@ def hard_reset_database() -> None:
                 # Stamp with head version if no previous version
                 import alembic.command
                 import alembic.config
-
-                from program.utils import root_dir
 
                 alembic_cfg = alembic.config.Config(root_dir / "src" / "alembic.ini")
                 alembic.command.stamp(alembic_cfg, "head")

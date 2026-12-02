@@ -1102,39 +1102,61 @@ class AllDebridDownloader(DownloaderBase):
     ) -> list[AllDebridFile | AllDebridDirectory] | None:
         """Get file entries and download links for a magnet from dedicated magnet/files endpoint."""
 
+        api = self.api
+        if api is None:
+            raise AllDebridError("AllDebrid API client has not been initialized")
+
+        response = api.session.post(
+            "v4/magnet/files",
+            data={"id": [magnet_id]},
+        )
+        self._maybe_backoff(response)
+
+        if not response.ok:
+            raise self._availability_error(response)
+
         try:
-            api = self.api
-            if api is None:
-                raise AllDebridError("AllDebrid API client has not been initialized")
-
-            response = api.session.post(
-                "v4/magnet/files",
-                data={"id": [magnet_id]},
-            )
-            self._maybe_backoff(response)
-
-            if not response.ok:
-                return None
-
+            raw_json = response.json()
             data = (
                 AllDebridResponse[AllDebridMagnetFilesResponse]
-                .model_validate({"data": response.json()})
+                .model_validate({"data": raw_json})
                 .data
             )
-            if isinstance(data, AllDebridErrorResponse):
-                return None
+        except (ValidationError, ValueError) as e:
+            raise AllDebridError(
+                f"Invalid response format from AllDebrid magnet/files: {e}"
+            ) from e
 
-            for magnet in data.data.magnets:
-                if isinstance(magnet, AllDebridMagnetFilesResponse.MagnetErrorInfo):
-                    continue
+        if isinstance(data, AllDebridErrorResponse):
+            raise self._error_from_detail(
+                data.error,
+                response.status_code,
+                retry_after=self._extract_retry_after(response),
+            )
 
-                if magnet.files:
+        matching_files: list[AllDebridFile | AllDebridDirectory] | None = None
+        first_error: AllDebridMagnetFilesResponse.MagnetErrorInfo | None = None
+        for magnet in data.data.magnets:
+            if isinstance(magnet, AllDebridMagnetFilesResponse.MagnetErrorInfo):
+                if str(magnet.id) == str(magnet_id):
+                    raise self._error_from_detail(magnet.error, response.status_code)
+                if first_error is None:
+                    first_error = magnet
+                continue
+
+            if magnet.files:
+                if str(magnet.id) == str(magnet_id):
                     return magnet.files
+                if matching_files is None:
+                    matching_files = magnet.files
 
-            return None
-        except Exception as e:
-            logger.debug(f"Error getting magnet files: {e}")
-            return None
+        if matching_files is not None:
+            return matching_files
+
+        if first_error is not None:
+            raise self._error_from_detail(first_error.error, response.status_code)
+
+        return None
 
     @staticmethod
     def _map_status_code(code: int) -> str:
