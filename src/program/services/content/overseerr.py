@@ -6,7 +6,7 @@ from loguru import logger
 from program.apis.overseerr_api import OverseerrAPI
 from program.core.runner import MediaItemGenerator, Runner, RunnerResult
 from program.db.db_functions import item_exists_by_any_id
-from program.media.item import MediaItem
+from program.media.item import MediaItem, Show
 from program.settings import settings_manager
 from program.settings.models import OverseerrModel
 
@@ -70,9 +70,21 @@ class Overseerr(Runner[OverseerrModel]):
 
         if overseerr_items:
             overseerr_items = [
-                item
-                for item in overseerr_items
-                if not item_exists_by_any_id(tvdb_id=item.tvdb_id, tmdb_id=item.tmdb_id)
+                overseerr_item
+                for overseerr_item in overseerr_items
+                if not item_exists_by_any_id(
+                    tvdb_id=overseerr_item.tvdb_id,
+                    tmdb_id=overseerr_item.tmdb_id,
+                    item_type=(
+                        "show"
+                        if (isinstance(overseerr_item, Show) or overseerr_item.tvdb_id)
+                        else (
+                            overseerr_item.type
+                            if overseerr_item.type != "mediaitem"
+                            else None
+                        )
+                    ),
+                )
             ]
 
         logger.info(f"Fetched {len(overseerr_items)} items from overseerr")

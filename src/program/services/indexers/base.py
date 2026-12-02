@@ -48,6 +48,14 @@ class BaseIndexer(Runner[IndexerModel]):
         is_anime = bool(item_a.is_anime or item_b.is_anime)
 
         if item_a.type == "mediaitem" and isinstance(item_b, Show):
+            for attr in (
+                "requested_by",
+                "requested_at",
+                "overseerr_id",
+                "requested_id",
+            ):
+                if (val := getattr(item_a, attr, None)) is not None:
+                    item_b.set(attr, val)
             item_a.set("seasons", item_b.seasons)
 
         if isinstance(item_b, Show) and item_a.type != "movie":

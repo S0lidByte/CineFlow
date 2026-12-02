@@ -1111,10 +1111,12 @@ class Show(MediaItem):
         self,
         episode_number: int,
         season_number: int | None = None,
+        *,
+        allow_absolute_fallback: bool = False,
     ) -> "Episode | None":
         """Get the absolute episode number based on season and episode."""
 
-        if not episode_number or episode_number == 0:
+        if not episode_number or episode_number <= 0:
             return None
 
         if season_number is not None:
@@ -1124,14 +1126,26 @@ class Show(MediaItem):
                 episode = next(
                     (e for e in season.episodes if e.number == episode_number), None
                 )
-
                 if episode:
                     return episode
 
+            if not allow_absolute_fallback:
+                return None
+
         episode_count = 0
 
-        for season in self.seasons:
-            for episode in season.episodes:
+        numbered_seasons = [
+            (s_num, s)
+            for s in self.seasons
+            if isinstance((s_num := cast("int | None", s.number)), int) and s_num > 0
+        ]
+        for _, season in sorted(numbered_seasons, key=lambda pair: pair[0]):
+            numbered_episodes = [
+                (e_num, e)
+                for e in season.episodes
+                if isinstance((e_num := cast("int | None", e.number)), int)
+            ]
+            for _, episode in sorted(numbered_episodes, key=lambda pair: pair[0]):
                 episode_count += 1
 
                 if episode_count == episode_number:

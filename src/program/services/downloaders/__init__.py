@@ -866,7 +866,11 @@ class Downloader(Runner[None, DownloaderBase]):
 
                 assert show
 
-                episode = show.get_absolute_episode(file_episode, season_number)
+                episode = show.get_absolute_episode(
+                    file_episode,
+                    season_number,
+                    allow_absolute_fallback=bool(show.is_anime and season_number == 1),
+                )
 
                 if episode is None:
                     logger.debug(
