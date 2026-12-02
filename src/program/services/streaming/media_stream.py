@@ -1,10 +1,12 @@
+import inspect
 import re
 import threading
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections import deque
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from enum import Enum
-from functools import cached_property
+from functools import cached_property, partial
 from http import HTTPStatus
 from math import ceil
 from time import monotonic
@@ -22,6 +24,7 @@ from program.settings import settings_manager
 from program.utils import benchmark
 from program.utils.async_client import AsyncClient
 from program.utils.proxy_client import ProxyClient
+from program.utils.stream_http import stream_http_timeout
 
 from .chunker import Chunk, Chunker, ChunkRange
 from .config import Config
@@ -103,6 +106,9 @@ class _DeliveryEntry:
     ready: trio.Event = field(default_factory=trio.Event)
     waiter_count: int = 0
     borrower_count: int = 0
+    # Monotonic timestamp when this entry was created; used to expire
+    # proactively-published transient entries that no reader ever claimed.
+    registered_at: float = field(default_factory=monotonic)
 
 
 class _DeliveryRegistry:
@@ -135,11 +141,49 @@ class _DeliveryRegistry:
             self._entries[start] = entry
             return entry
 
+    # Maximum age (seconds) for a proactively-published READY_TRANSIENT entry
+    # that was never claimed by any reader.  After this window the entry is
+    # considered stale and will be swept out by _expire_stale_transients().
+    _TRANSIENT_TTL_SECONDS: float = 10.0
+
     async def publish(self, start: int, payload: bytes) -> None:
-        """Transition a PENDING entry to READY_TRANSIENT and wake waiters."""
+        """Transition a PENDING entry to READY_TRANSIENT and wake waiters.
+
+        When a PENDING entry exists (a reader registered via register_pending()
+        is waiting), publish wakes it immediately.
+
+        When no entry exists the payload is stored as a zero-waiter
+        READY_TRANSIENT entry so that readers arriving shortly after the
+        producer (e.g. the VFS read that follows a prefetch publish) can still
+        find the bytes without issuing a second HTTP request.  The entry is
+        self-expiring via _expire_stale_transients() so it cannot accumulate
+        indefinitely in the absence of a consumer.
+
+        Crucially, waiter_count is kept at 0 (not 1) for proactively-published
+        entries.  Setting it to 1 without a matching release_reservation() /
+        release_borrow() call caused the entry to live forever and poisoned
+        has_pending() checks in the prefetch admission path, which in turn
+        forced every subsequent prefetch to be reclassified as a "demand" fetch
+        and broke the prefetch loop — producing the per-second streaming freeze.
+        """
         async with self._lock:
             entry = self._entries.get(start)
-            if entry is None or entry.state != _DeliveryState.PENDING:
+            if entry is None:
+                # No reader is waiting yet.  Publish a zero-waiter transient
+                # entry so upcoming readers can grab the payload without a
+                # second round-trip.  waiter_count stays 0 so that:
+                #   • has_pending() correctly returns False (no one is waiting),
+                #     preserving prefetch admission classification.
+                #   • The entry is cleaned up by _expire_stale_transients()
+                #     if no reader ever arrives within _TRANSIENT_TTL_SECONDS.
+                entry = _DeliveryEntry(start=start, waiter_count=0)
+                entry.payload = payload
+                entry.state = _DeliveryState.READY_TRANSIENT
+                entry.ready.set()
+                self._entries[start] = entry
+                return
+            if entry.state != _DeliveryState.PENDING:
+                # Already READY_TRANSIENT or RETIRED — nothing to do.
                 return
             entry.payload = payload
             entry.state = _DeliveryState.READY_TRANSIENT
@@ -230,9 +274,51 @@ class _DeliveryRegistry:
         return None
 
     def has_pending(self, start: int) -> bool:
-        """Sync check: is there a PENDING or READY_TRANSIENT entry for this offset?"""
+        """Sync check: is there a PENDING entry with at least one active waiter for this offset?
+
+        READY_TRANSIENT entries that were proactively published (waiter_count==0)
+        are intentionally excluded: they don't represent an in-flight demand
+        fetch, so treating them as "pending" would corrupt prefetch admission
+        classification (forcing prefetch chunks to be reclassified as demand
+        fetches and stalling the prefetch loop).
+        """
         entry = self._entries.get(start)
-        return entry is not None and entry.state != _DeliveryState.RETIRED
+        if entry is None:
+            return False
+        if entry.state == _DeliveryState.PENDING and entry.waiter_count > 0:
+            return True
+        # A READY_TRANSIENT entry with actual waiters (reader registered via
+        # register_pending before the payload arrived) also counts as pending
+        # from the admission perspective.
+        if entry.state == _DeliveryState.READY_TRANSIENT and entry.waiter_count > 0:
+            return True
+        return False
+
+    async def expire_stale_transients(self) -> None:
+        """Remove READY_TRANSIENT entries that exceeded the TTL with no active consumers.
+
+        Called periodically from the prefetch loop to prevent zero-waiter
+        transient entries (published proactively when no reader was waiting)
+        from leaking into the registry indefinitely.
+        """
+        cutoff = monotonic() - self._TRANSIENT_TTL_SECONDS
+        async with self._lock:
+            stale = [
+                start
+                for start, entry in self._entries.items()
+                if (
+                    entry.state == _DeliveryState.READY_TRANSIENT
+                    and entry.waiter_count == 0
+                    and entry.borrower_count == 0
+                    and entry.registered_at < cutoff
+                )
+            ]
+            for start in stale:
+                entry = self._entries.pop(start, None)
+                if entry is not None:
+                    # Ensure any late-arriving waiter on entry.ready is unblocked.
+                    entry.state = _DeliveryState.RETIRED
+                    entry.ready.set()
 
     def get_entry(self, start: int) -> _DeliveryEntry | None:
         """Sync access to an entry (for waiting on entry.ready)."""
@@ -266,6 +352,14 @@ class _ProducerClaims:
         if self._owners.get(start) is event:
             self._owners.pop(start)
             event.set()
+
+    def is_claimed(self, start: int) -> bool:
+        """Return True if an active producer currently owns ``start``."""
+        return start in self._owners
+
+    def active_starts(self) -> set[int]:
+        """Return snapshot of chunk start offsets owned by active producers."""
+        return set(self._owners)
 
     def wake_all(self) -> None:
         for event in self._owners.values():
@@ -493,6 +587,26 @@ else:
     FileHandleT = Any
 
 
+_STREAM_READ_CHUNK_SIZE = 262_144
+
+
+def _iter_raw_chunks(
+    response: Any, chunk_size: int = _STREAM_READ_CHUNK_SIZE
+) -> AsyncIterator[bytes]:
+    """Iterate response body with a larger buffer when response.aiter_raw supports chunk_size."""
+    aiter_raw = response.aiter_raw
+    try:
+        params = inspect.signature(aiter_raw).parameters
+        accepts_chunk_size = "chunk_size" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        accepts_chunk_size = False
+    if accepts_chunk_size:
+        return aiter_raw(chunk_size=chunk_size)
+    return aiter_raw()
+
+
 class MediaStream:
     """
     Represents an active streaming session for a file.
@@ -546,6 +660,8 @@ class MediaStream:
         # are delivered directly to waiting readers without a second HTTP request.
         self._delivery_registry = _DeliveryRegistry()
         self._consumer_end: int | None = None
+        self._last_protected_bucket: int | None = None
+        self._last_protected_at: float | None = None
         self._inflight_chunk: tuple[int, int] | None = None
         self.parallel_prefetch_workers = stream_settings.parallel_prefetch_workers
         self._producer_claims = _ProducerClaims()
@@ -555,6 +671,8 @@ class MediaStream:
         self._speculative_failures = 0
         self._speculative_scope: trio.CancelScope | None = None
         self._speculative_done: trio.Event | None = None
+        self._speculative_inflight_chunks: set[tuple[int, int]] = set()
+        self._batch_spec_starts: set[int] | None = None
         # Per-failed-URL transport recovery budget: allows re-arming after progression on new URL
         self._last_recovered_url: str | None = None
         self._bytes_transferred_at_last_recovery: int = 0
@@ -656,6 +774,8 @@ class MediaStream:
         self._trace_stream(
             f"Initialized stream with chunk size {self.config.chunk_size / (1024 * 1024):.2f} MB. "
             f"prefetch_chunks={self.config.prefetch_chunks}, "
+            f"parallel_prefetch_workers={self.parallel_prefetch_workers}, "
+            f"chunk_wait_timeout_seconds={self.config.chunk_wait_timeout_seconds}, "
             f"read_ahead={self.config.prefetch_chunks * self.config.chunk_size / (1024 * 1024):.0f} MB, "
             f"file_size={self.file_metadata.file_size} bytes",
         )
@@ -691,6 +811,43 @@ class MediaStream:
         )
         self._active_stream_connection: StreamConnection | None = None
 
+    def _invalidate_misaligned_connection(
+        self,
+        connection: Any,
+        *,
+        chunk_start: int,
+        chunk_size: int,
+        prefer_pending_demand: bool = False,
+    ) -> None:
+        """Force a reconnect after consuming bytes from a response whose read position did not advance."""
+        self._inflight_chunk = None
+        if getattr(getattr(self, "is_killed", None), "value", False) or not hasattr(
+            connection, "seek_required"
+        ):
+            return
+        if connection.seek_required.value:
+            return
+        seek_target_range = None
+        get_chunk_range = getattr(
+            getattr(self, "chunker", None), "get_chunk_range", None
+        )
+        if get_chunk_range is not None:
+            if prefer_pending_demand and hasattr(self, "_delivery_registry"):
+                pending_starts = self._uncached_foreground_starts()
+                if pending_starts:
+                    candidate = get_chunk_range(position=pending_starts[0], size=1)
+                    if candidate.uncached_chunks:
+                        seek_target_range = candidate
+            if seek_target_range is None:
+                fallback = get_chunk_range(position=chunk_start, size=chunk_size)
+                if fallback.uncached_chunks:
+                    seek_target_range = fallback
+        if seek_target_range is not None:
+            connection.seek(chunk_range=seek_target_range)
+        if not connection.seek_required.value:
+            connection.seek_range = None
+            connection.seek_required.value = True
+
     def _resolve_async_client(self) -> httpx.AsyncClient:
         """Return the current streaming client (from injected pool or DI fallback)."""
 
@@ -703,28 +860,60 @@ class MediaStream:
         return di[AsyncClient]
 
     def _update_runway_observation(self, position: int) -> None:
-        """Publish contiguous cached runway for the generic mount pressure signal."""
+        """Publish contiguous cached runway without eagerly materializing all window chunks."""
         manager = getattr(self, "adaptive_prefetch", None)
         if manager is None:
             return
         try:
-            window = self.chunker.get_chunk_range(
-                position=position,
-                size=self.config.chunk_size * manager.config.max_window_chunks,
-            )
+            file_size = getattr(getattr(self, "file_metadata", None), "file_size", None)
+            chunk_size = max(1, int(getattr(self.config, "chunk_size", 1)))
+            max_chunks = max(1, int(getattr(manager.config, "max_window_chunks", 48)))
+            horizon_end = position + chunk_size * max_chunks - 1
+            if isinstance(file_size, int) and file_size > 0:
+                horizon_end = min(horizon_end, file_size - 1)
+            if position < 0 or position > horizon_end:
+                manager.record_runway(cached_bytes=0, in_flight_bytes=0)
+                return
+
             cached_bytes = 0
             in_flight_bytes = 0
             inflight = getattr(self, "_inflight_chunk", None)
-            for chunk in window.chunks:
-                remaining = chunk.end - max(position, chunk.start) + 1
+            empty_spec: set[tuple[int, int]] = set()
+            speculative: set[tuple[int, int]] = getattr(
+                self, "_speculative_inflight_chunks", empty_spec
+            )
+            cur_gen = manager.current_generation
+            cur_pos = position
+            steps = 0
+            while cur_pos <= horizon_end and steps <= max_chunks + 2:
+                steps += 1
+                single = self.chunker.get_chunk_range(position=cur_pos, size=1)
+                chunks = getattr(single, "chunks", None)
+                if not chunks:
+                    break
+                chunk = (
+                    single.first_chunk if hasattr(single, "first_chunk") else chunks[0]
+                )
+                c_start = getattr(chunk, "start", None)
+                c_end = getattr(chunk, "end", None)
+                if not isinstance(c_start, int) or not isinstance(c_end, int):
+                    break
+                if c_end < cur_pos or c_start > horizon_end:
+                    break
+                remaining = c_end - max(position, c_start) + 1
                 if chunk.is_cached.value:
                     cached_bytes += remaining
-                elif inflight == (manager.current_generation, chunk.start):
-                    # Only the chunk actually being fetched, never reader reservations.
+                elif (cur_gen, c_start) in speculative or inflight == (
+                    cur_gen,
+                    c_start,
+                ):
+                    # Count all in-flight chunks (primary + speculative workers).
+                    # Speculative workers may cover non-contiguous chunks; keep scanning
+                    # but stop at the first uncovered gap after both sets.
                     in_flight_bytes += remaining
-                    break
                 else:
                     break
+                cur_pos = c_end + 1
             manager.record_runway(
                 cached_bytes=cached_bytes,
                 in_flight_bytes=in_flight_bytes,
@@ -732,6 +921,27 @@ class MediaStream:
         except Exception:
             # Runway telemetry must never affect delivery correctness.
             return
+
+    def _cache_pressure_percentages(self) -> tuple[float, float]:
+        """Return (cache_usage_pct, cache_protected_pct) safely for window sizing."""
+        cache_usage = 0.0
+        cache_protected = 0.0
+        try:
+            from .cache import Cache
+
+            if Cache in di:
+                cache_inst: Any = di[Cache]
+                if hasattr(cache_inst, "usage_percentage"):
+                    u_val: Any = cache_inst.usage_percentage
+                    raw_u: Any = u_val() if callable(u_val) else u_val
+                    cache_usage = float(cast(float, raw_u))
+                if hasattr(cache_inst, "protected_usage_percentage"):
+                    p_val: Any = cache_inst.protected_usage_percentage
+                    raw_p: Any = p_val() if callable(p_val) else p_val
+                    cache_protected = float(cast(float, raw_p))
+        except Exception:
+            pass
+        return cache_usage, cache_protected
 
     def _publish_telemetry_snapshot(self, stats: SessionStatistics) -> None:
         try:
@@ -910,11 +1120,21 @@ class MediaStream:
                     break
                 self._update_runway_observation(consumer_end + 1)
                 window = self._prefetch_window()
-                if label != "Prefetch gap-fill":
-                    chunks = self.chunker.get_prefetch_uncached(
+                # Sweep any stale proactive transient entries before re-evaluating
+                # the prefetch window; this prevents zero-waiter READY_TRANSIENT
+                # entries from poisoning has_pending() and get_prefetch_uncached().
+                await self._delivery_registry.expire_stale_transients()
+                raw_chunks = (
+                    self.chunker.get_prefetch_uncached(
                         after_end=consumer_end,
                         count=window,
                     )
+                    if label != "Prefetch gap-fill"
+                    else chunks
+                )
+                chunks = OrderedSet(
+                    c for c in raw_chunks if not self._is_transient_ready(c.start)
+                )
                 if not chunks:
                     break
                 chunk = chunks[0]
@@ -958,103 +1178,414 @@ class MediaStream:
         if done is not None:
             await done.wait()
 
-    async def _fetch_speculative_chunk(self, chunk: Chunk, generation: int) -> None:
-        """Fetch one exact bounded range, with independent response and cache-first handoff."""
+    def _uncached_foreground_starts(self) -> list[int]:
+        """Return the reader reservations that still need provider bytes."""
+        # A successful cache write wakes the reader before it releases its
+        # reservation. That cache-backed tail must not stop the speculative span.
+        return [
+            start
+            for start in self._delivery_registry.get_pending_starts()
+            if not self.chunker.get_chunk_range(
+                position=start
+            ).first_chunk.is_cached.value
+        ]
+
+    def _should_defer_speculative_chunk(
+        self,
+        chunk_start: int,
+        *,
+        span_starts: set[int] | None = None,
+    ) -> bool:
+        """Yield only when unowned foreground demand needs priority over this transfer."""
+        pending = self._uncached_foreground_starts()
+        if not pending:
+            return False
+        batch_spec_starts = getattr(self, "_batch_spec_starts", None)
+        for start in pending:
+            if start == chunk_start or (
+                span_starts is not None and start in span_starts
+            ):
+                # Waiting foreground reader needs a chunk owned by this worker/span.
+                continue
+            if batch_spec_starts is not None and start in batch_spec_starts:
+                # Active sibling speculative worker in this batch owns this start.
+                continue
+            return True
+        return False
+
+    def _max_speculative_span_chunks(self) -> int:
+        """Return max contiguous chunks a speculative worker coalesces into one GET."""
+        cfg = getattr(self, "config", None)
+        if cfg is None:
+            return 1
+        chunk_size = getattr(cfg, "chunk_size", 0)
+        block_size = getattr(cfg, "block_size", 128 * 1024)
+        if chunk_size < block_size or chunk_size >= 4 * 1024 * 1024:
+            return 1
+        return max(1, (4 * 1024 * 1024) // chunk_size)
+
+    async def _commit_speculative_chunk(
+        self,
+        chunk: Chunk,
+        data: bytes,
+        generation: int,
+        *,
+        fetch_started: float,
+    ) -> None:
+        """Publish one verified speculative chunk into cache and telemetry."""
         from .cache import CachePutResult
 
-        if not self._transport_generation_live(generation) or chunk.is_cached.value:
+        result = await self._cache_chunk(
+            start=chunk.start,
+            data=data,
+            admission=(
+                "demand"
+                if self._delivery_registry.has_pending(chunk.start)
+                else "prefetch"
+            ),
+        )
+        if not self._transport_generation_live(generation):
             return
+        if result in (
+            CachePutResult.STORED_HOT,
+            CachePutResult.STORED_WARM,
+        ):
+            chunk.emit_cache_signal()
+        self._speculative_bytes += len(data)
+        if hasattr(self, "adaptive_prefetch"):
+            self.adaptive_prefetch.record_provider_fetch(monotonic() - fetch_started)
+
+    def _speculative_timeout_budgets(self) -> tuple[float, float, float]:
+        """Return bounded (header_budget_s, chunk_stall_s, span_budget_s) for speculative transfers."""
+        config = getattr(self, "config", None)
+        wait_sec = max(
+            0.25,
+            float(getattr(config, "chunk_wait_timeout_seconds", 10.0)),
+        )
+        # Keep speculative stalls faster than the foreground chunk-wait budget so
+        # primary recovery retains headroom when chunk_wait_timeout_seconds >= 4s.
+        chunk_stall_sec = min(7.0, wait_sec - 3.0) if wait_sec >= 4.0 else wait_sec
+        header_budget_sec = min(5.0, chunk_stall_sec) if wait_sec >= 4.0 else wait_sec
+        span_budget_sec = (
+            max(chunk_stall_sec * 2.0, wait_sec * 0.6)
+            if wait_sec >= 15.0
+            else max(chunk_stall_sec * 2.0, wait_sec)
+        )
+        return header_budget_sec, chunk_stall_sec, span_budget_sec
+
+    async def _fetch_speculative_span_run(
+        self,
+        sub_run: list[Chunk],
+        generation: int,
+        *,
+        unattempted_out: list[Chunk] | None = None,
+    ) -> bool:
+        """Fetch a bounded contiguous chunk run in one streaming Range GET."""
+        if not sub_run or not self._transport_generation_live(generation):
+            return False
+
+        claimed: list[tuple[Chunk, trio.Event]] = []
+        stop_idx: int | None = None
+        include_stop_chunk = False
+        for loop_idx, chunk in enumerate(sub_run):
+            if chunk.is_cached.value:
+                stop_idx = loop_idx
+                break
+            acquired, claim = self._producer_claims.acquire(chunk.start)
+            if not acquired:
+                stop_idx = loop_idx
+                break
+            if chunk.is_cached.value:
+                self._producer_claims.release(chunk.start, claim)
+                stop_idx = loop_idx
+                break
+            if claimed and chunk.start != claimed[-1][0].start + claimed[-1][0].size:
+                self._producer_claims.release(chunk.start, claim)
+                stop_idx = loop_idx
+                include_stop_chunk = True
+                break
+            claimed.append((chunk, claim))
+
+        if stop_idx is not None and unattempted_out is not None:
+            tail_start = stop_idx if include_stop_chunk else stop_idx + 1
+            unattempted_out.extend(sub_run[tail_start:])
+
+        if not claimed:
+            return False
+
+        if len(claimed) == 1:
+            only_chunk, only_claim = claimed[0]
+            self._producer_claims.release(only_chunk.start, only_claim)
+            return await self._fetch_speculative_chunk(only_chunk, generation)
+
+        span_starts = {c.start for c, _ in claimed}
+        try:
+            if self._should_defer_speculative_chunk(
+                claimed[0][0].start, span_starts=span_starts
+            ):
+                return True
+            pool = self._http_pool
+            if pool is None:
+                return False
+            try:
+                async with pool.admit("body", workload="background"):
+                    if not self._transport_generation_live(generation):
+                        return False
+                    if self._should_defer_speculative_chunk(
+                        claimed[0][0].start, span_starts=span_starts
+                    ):
+                        return True
+
+                    lease = pool.acquire_lease(use_proxy=self._use_proxy_client)
+                    spec_chunks = getattr(self, "_speculative_inflight_chunks", None)
+                    span_start = claimed[0][0].start
+                    span_end = claimed[-1][0].end
+                    expected_total = span_end - span_start + 1
+                    try:
+                        self._speculative_active += 1
+                        self._speculative_peak = max(
+                            self._speculative_peak, self._speculative_active
+                        )
+                        if spec_chunks is not None:
+                            for c, _ in claimed:
+                                spec_chunks.add((generation, c.start))
+                        url = self.target_url.value
+                        header_budget_sec, chunk_stall_sec, span_budget_sec = (
+                            self._speculative_timeout_budgets()
+                        )
+                        req_context = lease.client.stream(
+                            "GET",
+                            url,
+                            timeout=self._request_http_timeout(),
+                            headers={
+                                "Accept-Encoding": "identity",
+                                "Range": format_range_header(span_start, span_end),
+                            },
+                        )
+                        span_started = trio.current_time()
+                        hard_deadline = span_started + span_budget_sec
+                        with trio.fail_at(
+                            min(hard_deadline, span_started + header_budget_sec)
+                        ) as chunk_scope:
+                            async with observe_response(
+                                req_context, self.session_statistics, speculative=True
+                            ) as response:
+                                response.raise_for_status()
+                                parsed = validate_range_response(
+                                    response,
+                                    span_start,
+                                    span_end,
+                                    self.provider,
+                                    self.file_metadata.file_size,
+                                )
+                                if (
+                                    parsed is None
+                                    or parsed.last_byte != span_end
+                                    or parsed.complete_length
+                                    != self.file_metadata.file_size
+                                ):
+                                    raise ValueError(
+                                        "Speculative span Content-Range does not match exact span/file size"
+                                    )
+                                length = response.headers.get("Content-Length")
+                                if length is not None and int(length) != expected_total:
+                                    raise ValueError(
+                                        "Speculative span Content-Length mismatch"
+                                    )
+
+                                buf = bytearray()
+                                cursor = 0
+                                consumed_total = 0
+                                idx = 0
+                                chunk_started = monotonic()
+                                chunk_scope.deadline = min(
+                                    hard_deadline, trio.current_time() + chunk_stall_sec
+                                )
+                                async for part in _iter_raw_chunks(response):
+                                    if not self._transport_generation_live(generation):
+                                        return False
+                                    buf.extend(part)
+                                    if (
+                                        len(buf) - cursor
+                                        > expected_total - consumed_total
+                                    ):
+                                        raise ValueError(
+                                            "Speculative span response exceeds requested range"
+                                        )
+                                    while idx < len(claimed):
+                                        cur, cur_claim = claimed[idx]
+                                        if len(buf) - cursor < cur.size:
+                                            break
+                                        payload = bytes(buf[cursor : cursor + cur.size])
+                                        cursor += cur.size
+                                        consumed_total += cur.size
+                                        # Suspend the per-chunk network stall timer while publishing
+                                        # already-downloaded bytes to cache so disk/demotion contention
+                                        # cannot discard a finished chunk (still bounded by hard_deadline).
+                                        chunk_scope.deadline = hard_deadline
+                                        await self._commit_speculative_chunk(
+                                            cur,
+                                            payload,
+                                            generation,
+                                            fetch_started=chunk_started,
+                                        )
+                                        self._producer_claims.release(
+                                            cur.start, cur_claim
+                                        )
+                                        if spec_chunks is not None:
+                                            spec_chunks.discard((generation, cur.start))
+                                        idx += 1
+                                        chunk_started = monotonic()
+                                        chunk_scope.deadline = min(
+                                            hard_deadline,
+                                            trio.current_time() + chunk_stall_sec,
+                                        )
+                                    if cursor >= 1024 * 1024:
+                                        del buf[:cursor]
+                                        cursor = 0
+                                if (
+                                    idx != len(claimed)
+                                    or consumed_total != expected_total
+                                ):
+                                    raise ValueError(
+                                        "Truncated speculative span response"
+                                    )
+                    finally:
+                        self._speculative_active -= 1
+                        if spec_chunks is not None:
+                            for c, _ in claimed:
+                                spec_chunks.discard((generation, c.start))
+                        with trio.CancelScope(shield=True):
+                            await pool.release_lease(lease)
+            except httpx.PoolTimeout:
+                return False
+        except trio.Cancelled:
+            raise
+        except Exception as exc:
+            self._speculative_failures += 1
+            self.session_statistics.speculative_failures += 1
+            self.session_statistics.publish()
+            logger.debug(
+                self.build_log_message(
+                    f"Speculative span skipped: {type(exc).__name__}"
+                )
+            )
+        finally:
+            for c, claim in claimed:
+                self._producer_claims.release(c.start, claim)
+        return False
+
+    async def _fetch_speculative_chunk(self, chunk: Chunk, generation: int) -> bool:
+        """Fetch one bounded range; return True only if foreground demand deferred it."""
+        if not self._transport_generation_live(generation) or chunk.is_cached.value:
+            return False
         acquired, claim = self._producer_claims.acquire(chunk.start)
         if not acquired:
-            return
+            return False
         try:
-            if chunk.is_cached.value or self._delivery_registry.get_pending_starts():
-                return
+            if chunk.is_cached.value:
+                return False
+            if self._should_defer_speculative_chunk(chunk.start):
+                return True
             # Reserve a body token before opening the independent HTTP response.
             # Speculative saturation is a soft yield, never a pool heal.
             pool = self._http_pool
             if pool is None:
-                return
+                return False
             try:
                 async with pool.admit("body", workload="background"):
                     if (
                         not self._transport_generation_live(generation)
                         or chunk.is_cached.value
-                        or self._delivery_registry.get_pending_starts()
                     ):
-                        return
+                        return False
+                    if self._should_defer_speculative_chunk(chunk.start):
+                        return True
                     lease = pool.acquire_lease(use_proxy=self._use_proxy_client)
                     try:
                         self._speculative_active += 1
                         self._speculative_peak = max(
                             self._speculative_peak, self._speculative_active
                         )
+                        spec_chunks = getattr(
+                            self, "_speculative_inflight_chunks", None
+                        )
+                        if spec_chunks is not None:
+                            spec_chunks.add((generation, chunk.start))
                         url = self.target_url.value
+                        header_budget_sec, chunk_stall_sec, _ = (
+                            self._speculative_timeout_budgets()
+                        )
                         req_context = lease.client.stream(
                             "GET",
                             url,
+                            timeout=self._request_http_timeout(),
                             headers={
                                 "Accept-Encoding": "identity",
                                 "Range": format_range_header(chunk.start, chunk.end),
                             },
                         )
-                        async with observe_response(
-                            req_context, self.session_statistics, speculative=True
-                        ) as response:
-                            response.raise_for_status()
-                            parsed = validate_range_response(
-                                response,
-                                chunk.start,
-                                chunk.end,
-                                self.provider,
-                                self.file_metadata.file_size,
-                            )
-                            if (
-                                parsed is None
-                                or parsed.last_byte != chunk.end
-                                or parsed.complete_length
-                                != self.file_metadata.file_size
-                            ):
-                                raise ValueError(
-                                    "Speculative Content-Range does not match exact chunk/file size"
+                        with trio.fail_at(
+                            trio.current_time() + header_budget_sec
+                        ) as chunk_scope:
+                            async with observe_response(
+                                req_context, self.session_statistics, speculative=True
+                            ) as response:
+                                response.raise_for_status()
+                                parsed = validate_range_response(
+                                    response,
+                                    chunk.start,
+                                    chunk.end,
+                                    self.provider,
+                                    self.file_metadata.file_size,
                                 )
-                            length = response.headers.get("Content-Length")
-                            if length is not None and int(length) != chunk.size:
-                                raise ValueError("Speculative Content-Length mismatch")
-                            data = bytearray()
-                            async for part in response.aiter_raw():
-                                data.extend(part)
-                                if len(data) > chunk.size:
+                                if (
+                                    parsed is None
+                                    or parsed.last_byte != chunk.end
+                                    or parsed.complete_length
+                                    != self.file_metadata.file_size
+                                ):
                                     raise ValueError(
-                                        "Speculative response exceeds requested chunk"
+                                        "Speculative Content-Range does not match exact chunk/file size"
                                     )
-                            if len(data) != chunk.size:
-                                raise ValueError("Truncated speculative response")
+                                length = response.headers.get("Content-Length")
+                                if length is not None and int(length) != chunk.size:
+                                    raise ValueError(
+                                        "Speculative Content-Length mismatch"
+                                    )
+                                data = bytearray()
+                                chunk_scope.deadline = (
+                                    trio.current_time() + chunk_stall_sec
+                                )
+                                async for part in _iter_raw_chunks(response):
+                                    if not self._transport_generation_live(generation):
+                                        return False
+                                    data.extend(part)
+                                    if len(data) > chunk.size:
+                                        raise ValueError(
+                                            "Speculative response exceeds requested chunk"
+                                        )
+                                if len(data) != chunk.size:
+                                    raise ValueError("Truncated speculative response")
                         if not self._transport_generation_live(generation):
-                            return
-                        result = await self._cache_chunk(
-                            start=chunk.start,
-                            data=bytes(data),
-                            admission=(
-                                "demand"
-                                if self._delivery_registry.has_pending(chunk.start)
-                                else "prefetch"
-                            ),
+                            return False
+                        await self._commit_speculative_chunk(
+                            chunk,
+                            bytes(data),
+                            generation,
+                            fetch_started=monotonic(),
                         )
-                        if not self._transport_generation_live(generation):
-                            return
-                        if result in (
-                            CachePutResult.STORED_HOT,
-                            CachePutResult.STORED_WARM,
-                        ):
-                            chunk.emit_cache_signal()
-                        self._speculative_bytes += len(data)
                     finally:
                         self._speculative_active -= 1
+                        spec_chunks = getattr(
+                            self, "_speculative_inflight_chunks", None
+                        )
+                        if spec_chunks is not None:
+                            spec_chunks.discard((generation, chunk.start))
                         with trio.CancelScope(shield=True):
                             await pool.release_lease(lease)
             except httpx.PoolTimeout:
-                return
+                return False
         except trio.Cancelled:
             raise
         except Exception as exc:
@@ -1068,18 +1599,201 @@ class MediaStream:
             )
         finally:
             self._producer_claims.release(chunk.start, claim)
+        return False
 
-    async def _fetch_speculative_span(self, span: list[Chunk], generation: int) -> None:
-        """Fetch a contiguous span of speculative chunks sequentially on a background worker."""
-        for chunk in span:
-            if not self._transport_generation_live(generation):
-                break
-            if (
-                hasattr(self, "_delivery_registry")
-                and self._delivery_registry.get_pending_starts()
-            ):
-                break
-            await self._fetch_speculative_chunk(chunk, generation)
+    async def _fetch_speculative_span(
+        self,
+        span: list[Chunk],
+        generation: int,
+        primary_span: list[Chunk] | None = None,
+        primary_done: trio.Event | None = None,
+        *,
+        work_queues: list[deque[Chunk]] | None = None,
+        queue_index: int | None = None,
+        on_ownership_change: Callable[[], None] | None = None,
+    ) -> None:
+        """Yield to unowned foreground work, coalesce contiguous runs, and steal stalled tails."""
+        primary: dict[int, Chunk] | None = (
+            {(c if isinstance(c, int) else c.start): c for c in primary_span}
+            if primary_span is not None
+            else None
+        )
+        my_queue: deque[Chunk] = (
+            work_queues[queue_index]
+            if (work_queues is not None and queue_index is not None)
+            else deque(span)
+        )
+        max_run = self._max_speculative_span_chunks()
+
+        def _is_cached(item: Any) -> bool:
+            cached = getattr(item, "is_cached", None)
+            return bool(getattr(cached, "value", False))
+
+        def _item_start(item: Chunk | int) -> int:
+            return item if isinstance(item, int) else item.start
+
+        def _pop_next_run() -> list[Any]:
+            run: list[Any] = []
+            while my_queue and len(run) < max_run:
+                head = my_queue[0]
+                if _is_cached(head):
+                    my_queue.popleft()
+                    continue
+                if run and (
+                    not hasattr(head, "start")
+                    or not hasattr(run[-1], "start")
+                    or not hasattr(run[-1], "size")
+                    or head.start != run[-1].start + run[-1].size
+                ):
+                    break
+                run.append(my_queue.popleft())
+            if run or work_queues is None:
+                return run
+
+            # Own queue drained: steal contiguous unclaimed chunks from the tail
+            # of the longest peer queue so straggling workers never stall the batch.
+            steal_source = max(
+                (q for q in work_queues if q is not my_queue and len(q) > 0),
+                key=len,
+                default=None,
+            )
+            if steal_source is None:
+                return []
+            steal_cap = min(max_run, max(1, len(steal_source) // 2))
+            stolen: deque[Any] = deque()
+            while steal_source and len(stolen) < steal_cap:
+                tail = steal_source[-1]
+                if _is_cached(tail):
+                    steal_source.pop()
+                    continue
+                tail_start = _item_start(tail)
+                claims = getattr(self, "_producer_claims", None)
+                if claims is not None and claims.is_claimed(tail_start):
+                    break
+                if stolen and (
+                    not hasattr(tail, "start")
+                    or not hasattr(tail, "size")
+                    or not hasattr(stolen[0], "start")
+                    or tail.start + tail.size != stolen[0].start
+                ):
+                    break
+                stolen.appendleft(steal_source.pop())
+            return list(stolen)
+
+        batch_spec = getattr(self, "_batch_spec_starts", None)
+        try:
+            while self._transport_generation_live(generation):
+                sub_run = _pop_next_run()
+                if not sub_run:
+                    return
+                sub_starts = {_item_start(c) for c in sub_run}
+                while self._transport_generation_live(generation):
+                    pending = (
+                        self._uncached_foreground_starts()
+                        if hasattr(self, "_delivery_registry")
+                        else []
+                    )
+                    blocking_pending = [
+                        s
+                        for s in pending
+                        if s not in sub_starts
+                        and (batch_spec is None or s not in batch_spec)
+                    ]
+                    if not blocking_pending:
+                        if len(sub_run) == 1:
+                            deferred = await self._fetch_speculative_chunk(
+                                sub_run[0], generation
+                            )
+                        else:
+                            unattempted_tail: list[Chunk] = []
+                            deferred = await self._fetch_speculative_span_run(
+                                sub_run,
+                                generation,
+                                unattempted_out=unattempted_tail,
+                            )
+                            if unattempted_tail:
+                                attempted_end = len(sub_run) - len(unattempted_tail)
+                                for tail_chunk in reversed(unattempted_tail):
+                                    my_queue.appendleft(tail_chunk)
+                                sub_run = sub_run[:attempted_end]
+                                sub_starts = {_item_start(c) for c in sub_run}
+                        if not deferred:
+                            discarded = False
+                            claims = getattr(self, "_producer_claims", None)
+                            if batch_spec is not None:
+                                for c in sub_run:
+                                    if not _is_cached(c):
+                                        start_val = _item_start(c)
+                                        if start_val in batch_spec and (
+                                            claims is None
+                                            or not claims.is_claimed(start_val)
+                                        ):
+                                            batch_spec.discard(start_val)
+                                            discarded = True
+                            if discarded and on_ownership_change is not None:
+                                on_ownership_change()
+                            break
+                        pending = (
+                            self._uncached_foreground_starts()
+                            if hasattr(self, "_delivery_registry")
+                            else []
+                        )
+                        blocking_pending = [
+                            s
+                            for s in pending
+                            if s not in sub_starts
+                            and (batch_spec is None or s not in batch_spec)
+                        ]
+                        if not blocking_pending:
+                            continue
+
+                    if (
+                        primary is None
+                        or primary_done is None
+                        or primary_done.is_set()
+                        or any(start not in primary for start in blocking_pending)
+                    ):
+                        for c in reversed(sub_run):
+                            my_queue.appendleft(c)
+                        return
+                    start = blocking_pending[0]
+                    reservation = self._delivery_registry.get_entry(start)
+                    primary_chunk = primary[start]
+                    if reservation is not None:
+                        if hasattr(primary_chunk, "is_cached"):
+                            await trio_util.wait_any(
+                                lambda: primary_chunk.is_cached.wait_value(True),
+                                reservation.ready.wait,
+                                primary_done.wait,
+                            )
+                        else:
+                            await trio_util.wait_any(
+                                reservation.ready.wait,
+                                primary_done.wait,
+                            )
+                    elif hasattr(primary_chunk, "is_cached"):
+                        await trio_util.wait_any(
+                            lambda: primary_chunk.is_cached.wait_value(True),
+                            primary_done.wait,
+                        )
+                    else:
+                        await primary_done.wait()
+                else:
+                    return
+        finally:
+            discarded_leftover = False
+            if batch_spec is not None:
+                claims = getattr(self, "_producer_claims", None)
+                while my_queue:
+                    leftover = my_queue.popleft()
+                    start_val = _item_start(leftover)
+                    if start_val in batch_spec and (
+                        claims is None or not claims.is_claimed(start_val)
+                    ):
+                        batch_spec.discard(start_val)
+                        discarded_leftover = True
+            if discarded_leftover and on_ownership_change is not None:
+                on_ownership_change()
 
     def _partition_prefetch_spans(
         self, chunks: OrderedSet[Chunk] | list[Chunk], parallel_workers: int
@@ -1146,21 +1860,89 @@ class MediaStream:
             primary_span, spec_spans = self._partition_prefetch_spans(
                 chunks, self.parallel_prefetch_workers
             )
-            with trio.CancelScope() as scope:
+            primary_done = trio.Event()
+            ownership_changed = trio.Event()
+
+            def _notify_ownership_changed() -> None:
+                nonlocal ownership_changed
+                ownership_changed.set()
+                ownership_changed = trio.Event()
+
+            batch_starts: set[int] = {
+                chunk if isinstance(chunk, int) else chunk.start for chunk in chunks
+            }
+            spec_starts: set[int] = {
+                chunk if isinstance(chunk, int) else chunk.start
+                for span in spec_spans
+                for chunk in span
+            }
+            self._batch_spec_starts = spec_starts
+            work_queues = [deque(span) for span in spec_spans]
+
+            def _has_unowned_demand() -> bool:
+                recent_reads = getattr(self, "recent_reads", None)
+                if recent_reads is None or recent_reads.current_read.value is None:
+                    return False
+                claims = getattr(self, "_producer_claims", None)
+                primary_finished = primary_done.is_set()
+                for start in self._uncached_foreground_starts():
+                    if start not in batch_starts:
+                        return True
+                    if (
+                        primary_finished
+                        and start not in spec_starts
+                        and (claims is None or not claims.is_claimed(start))
+                    ):
+                        return True
+                return False
+
+            async def wait_for_unowned_demand() -> None:
+                recent_reads = getattr(self, "recent_reads", None)
+                if recent_reads is None:
+                    await trio.sleep_forever()
+                else:
+                    while not _has_unowned_demand():
+                        cur_event = ownership_changed
+                        await trio_util.wait_any(
+                            lambda: recent_reads.current_read.wait_value(
+                                lambda _v: _has_unowned_demand()
+                            ),
+                            cur_event.wait,
+                        )
+
+            # The nursery is a batch barrier. Demand outside active batch owners
+            # has no producer here, so waiting for an unrelated speculative body
+            # would stall playback until that body's timeout. Drain its owners
+            # first, then let the main loop dispatch the queued foreground read.
+            async with trio_util.move_on_when(wait_for_unowned_demand) as scope:
                 self._speculative_scope = scope
                 async with trio.open_nursery() as nursery:
-                    for span in spec_spans:
+                    for q_idx, span in enumerate(spec_spans):
                         nursery.start_soon(
-                            self._fetch_speculative_span, span, generation
+                            partial(
+                                self._fetch_speculative_span,
+                                span,
+                                generation,
+                                primary_span,
+                                primary_done,
+                                work_queues=work_queues,
+                                queue_index=q_idx,
+                                on_ownership_change=_notify_ownership_changed,
+                            )
                         )
-                    await process_chunks(
-                        OrderedSet(primary_span),
-                        is_prefetch=True,
-                        prefetch_gen=generation,
-                    )
+                    try:
+                        await process_chunks(
+                            OrderedSet(primary_span),
+                            is_prefetch=True,
+                            prefetch_gen=generation,
+                        )
+                    finally:
+                        primary_done.set()
+                        _notify_ownership_changed()
                     if not self._transport_generation_live(generation):
                         nursery.cancel_scope.cancel()
         finally:
+            self._batch_spec_starts = None
             self._speculative_scope = None
             self._speculative_done = None
             done.set()
@@ -1223,6 +2005,21 @@ class MediaStream:
             DebridServiceRangeNotSatisfiableException,
             DebridServiceFairUsageLimitException,
         ) as e:
+            cause = getattr(e, "__cause__", None)
+            if (
+                isinstance(e, DebridServiceUnableToConnectException)
+                and self.session_statistics.bytes_transferred > 0
+                and isinstance(cause, httpx.HTTPStatusError)
+                and cause.response.status_code == HTTPStatus.SERVICE_UNAVAILABLE
+            ):
+                logger.warning(
+                    self.build_log_message(
+                        "Mid-stream HTTP 503 Service Unavailable after refresh fallback; "
+                        "treating as recoverable reconnect instead of fatal death"
+                    )
+                )
+                raise RecoverableMediaStreamException(e) from e
+
             logger.exception(
                 self.build_log_message(
                     f"{e.__class__.__name__} occurred whilst managing stream connection: {e}"
@@ -1249,6 +2046,12 @@ class MediaStream:
                 # Set to True by _process_chunks when it reads 0 bytes, so the
                 # outer retry loop can refresh the URL before reconnecting.
                 needs_url_refresh = False
+                # Bug-A fix: reset attempt_count after sustained healthy delivery.
+                # Once 16 MiB of body bytes have been transferred without an error
+                # the cumulative retry budget is refreshed so transient CDN glitches
+                # early in the session cannot exhaust the budget for later playback.
+                _HEALTHY_RESET_BYTES = 16 * 1024 * 1024  # 16 MiB
+                _bytes_at_error_reset: int = 0
 
                 seek_range: ChunkRange | None = None
                 run_generation = getattr(
@@ -1262,8 +2065,13 @@ class MediaStream:
                         latest_read = self.recent_reads.current_read.value
                         if latest_read is not None:
                             seek_range = latest_read.chunk_range
-                            position = seek_range.position
+                            position = getattr(
+                                seek_range, "position", seek_range.request_range[0]
+                            )
                         attempt_count = 0
+                        _bytes_at_error_reset = (
+                            self.session_statistics.bytes_transferred
+                        )
                     failed_connection: StreamConnection | None = None
                     run_generation = getattr(
                         getattr(self, "adaptive_prefetch", None),
@@ -1271,6 +2079,19 @@ class MediaStream:
                         0,
                     )
                     try:
+                        if (
+                            needs_url_refresh
+                            and not url_refresh_attempted
+                            and getattr(
+                                getattr(self, "file_metadata", None),
+                                "original_filename",
+                                None,
+                            )
+                        ):
+                            url_refresh_attempted = True
+                            await self._refresh_download_url()
+                            url_refresh_attempted = False
+                            needs_url_refresh = False
                         async with self.manage_connection(
                             position=position
                         ) as connection:
@@ -1310,6 +2131,11 @@ class MediaStream:
                                     ):
                                         for claimed_chunk in chunks:
                                             while not claimed_chunk.is_cached.value:
+                                                # A nested read may have requested a reconnect.
+                                                # Preserve its first missing offset until the
+                                                # connection watcher actually replaces the body.
+                                                if connection.seek_required.value:
+                                                    return
                                                 delivery = (
                                                     self._delivery_registry.get_entry(
                                                         claimed_chunk.start
@@ -1445,71 +2271,83 @@ class MediaStream:
                                                 return
 
                                             chunk_label = f"[{chunk.start}-{chunk.end}]"
-
-                                            with benchmark(
-                                                log=lambda duration, c=chunk: (
-                                                    logger.log(
-                                                        "STREAM",
-                                                        self.build_log_message(
-                                                            f"Fetching {c} took {duration}s"
-                                                        ),
+                                            stream_consumed = False
+                                            try:
+                                                with benchmark(
+                                                    log=lambda duration, c=chunk: (
+                                                        logger.log(
+                                                            "STREAM",
+                                                            self.build_log_message(
+                                                                f"Fetching {c} took {duration}s"
+                                                            ),
+                                                        )
+                                                        if self.enable_tracing
+                                                        else None
                                                     )
-                                                    if self.enable_tracing
-                                                    else None
-                                                )
-                                            ):
-                                                fetch_started = monotonic()
-                                                ap_mgr = getattr(
-                                                    self, "adaptive_prefetch", None
-                                                )
-                                                fetch_generation = (
-                                                    ap_mgr.current_generation
-                                                    if ap_mgr is not None
-                                                    else 0
-                                                )
-                                                self._inflight_chunk = (
-                                                    fetch_generation,
-                                                    chunk.start,
-                                                )
-                                                chunk_buffer = bytearray()
-                                                wait_sec = float(
-                                                    self.config.chunk_wait_timeout_seconds
-                                                )
-                                                headroom = (
-                                                    3.0
-                                                    if wait_sec >= 4.0
-                                                    else (
-                                                        1.0 if wait_sec >= 2.0 else 0.5
+                                                ):
+                                                    fetch_started = monotonic()
+                                                    ap_mgr = getattr(
+                                                        self, "adaptive_prefetch", None
                                                     )
-                                                )
-                                                body_read_stall_timeout = min(
-                                                    7.0,
-                                                    max(0.5, wait_sec - headroom),
-                                                )
-                                                while len(chunk_buffer) < chunk.size:
-                                                    if (
-                                                        is_prefetch
-                                                        and prefetch_gen is not None
+                                                    fetch_generation = (
+                                                        ap_mgr.current_generation
+                                                        if ap_mgr is not None
+                                                        else 0
+                                                    )
+                                                    self._inflight_chunk = (
+                                                        fetch_generation,
+                                                        chunk.start,
+                                                    )
+                                                    chunk_buffer = bytearray()
+                                                    wait_sec = float(
+                                                        self.config.chunk_wait_timeout_seconds
+                                                    )
+                                                    headroom = (
+                                                        3.0
+                                                        if wait_sec >= 4.0
+                                                        else (
+                                                            1.0
+                                                            if wait_sec >= 2.0
+                                                            else 0.5
+                                                        )
+                                                    )
+                                                    body_read_stall_timeout = min(
+                                                        7.0,
+                                                        max(0.5, wait_sec - headroom),
+                                                    )
+                                                    # A trickle can keep resetting the idle timer
+                                                    # without delivering a usable chunk. One body
+                                                    # attempt must also respect the chunk wait budget.
+                                                    chunk_deadline = (
+                                                        trio.current_time() + wait_sec
+                                                    )
+                                                    while (
+                                                        len(chunk_buffer) < chunk.size
                                                     ):
-                                                        if hasattr(
-                                                            self,
-                                                            "adaptive_prefetch",
-                                                        ) and self.adaptive_prefetch.should_abort_prefetch(
-                                                            prefetch_gen
+                                                        if (
+                                                            is_prefetch
+                                                            and prefetch_gen is not None
                                                         ):
-                                                            self._trace_stream(
-                                                                f"Prefetch read aborted mid-chunk #{chunk.index}: seek detected"
-                                                            )
-                                                            if len(chunk_buffer) > 0:
-                                                                # Partial bytes consumed from socket; reposition connection before next demand
-                                                                connection.seek(
-                                                                    chunk_range=self.chunker.get_chunk_range(
-                                                                        position=chunk.start,
-                                                                        size=chunk.size,
-                                                                    )
+                                                            if hasattr(
+                                                                self,
+                                                                "adaptive_prefetch",
+                                                            ) and self.adaptive_prefetch.should_abort_prefetch(
+                                                                prefetch_gen
+                                                            ):
+                                                                self._trace_stream(
+                                                                    f"Prefetch read aborted mid-chunk #{chunk.index}: seek detected"
                                                                 )
-                                                            return
-                                                    try:
+                                                                if (
+                                                                    len(chunk_buffer)
+                                                                    > 0
+                                                                    or stream_consumed
+                                                                ):
+                                                                    self._invalidate_misaligned_connection(
+                                                                        connection,
+                                                                        chunk_start=chunk.start,
+                                                                        chunk_size=chunk.size,
+                                                                    )
+                                                                return
                                                         raw_part = getattr(
                                                             connection,
                                                             "pending_body",
@@ -1517,254 +2355,186 @@ class MediaStream:
                                                         )
                                                         if not raw_part:
                                                             # Empty fragments are not byte progress.
-                                                            with trio.fail_after(
-                                                                body_read_stall_timeout
-                                                            ):
-                                                                while not raw_part:
-                                                                    raw_part = await anext(
-                                                                        connection.reader
-                                                                    )
-                                                    except trio.TooSlowError as err:
-                                                        raise httpx.ReadTimeout(
-                                                            f"HTTP response-body read stalled for {body_read_stall_timeout:.1f}s"
-                                                        ) from err
-                                                    except StopAsyncIteration:
-                                                        break
-                                                    remaining = chunk.size - len(
-                                                        chunk_buffer
-                                                    )
-                                                    chunk_buffer.extend(
-                                                        raw_part[:remaining]
-                                                    )
-                                                    connection.pending_body = raw_part[
-                                                        remaining:
-                                                    ]
-                                                data = bytes(chunk_buffer)
-                                                if (
-                                                    is_prefetch
-                                                    and hasattr(
-                                                        self, "adaptive_prefetch"
-                                                    )
-                                                    and self.adaptive_prefetch.should_abort_prefetch(
-                                                        fetch_generation
-                                                    )
-                                                ):
-                                                    self._inflight_chunk = None
-                                                    connection.seek(
-                                                        chunk_range=self.chunker.get_chunk_range(
-                                                            position=chunk.start
+                                                            idle_deadline = (
+                                                                trio.current_time()
+                                                                + body_read_stall_timeout
+                                                            )
+                                                            deadline = min(
+                                                                chunk_deadline,
+                                                                idle_deadline,
+                                                            )
+                                                            try:
+                                                                with trio.fail_at(
+                                                                    deadline
+                                                                ):
+                                                                    while not raw_part:
+                                                                        raw_part = await anext(
+                                                                            connection.reader
+                                                                        )
+                                                            except (
+                                                                trio.TooSlowError
+                                                            ) as err:
+                                                                if (
+                                                                    deadline
+                                                                    == chunk_deadline
+                                                                ):
+                                                                    raise httpx.ReadTimeout(
+                                                                        f"HTTP response-body chunk did not complete within {wait_sec:.1f}s"
+                                                                    ) from err
+                                                                raise httpx.ReadTimeout(
+                                                                    f"HTTP response-body read stalled for {body_read_stall_timeout:.1f}s"
+                                                                ) from err
+                                                            except StopAsyncIteration:
+                                                                break
+                                                        remaining = chunk.size - len(
+                                                            chunk_buffer
                                                         )
-                                                    )
-                                                    return
+                                                        stream_consumed = True
+                                                        chunk_buffer.extend(
+                                                            raw_part[:remaining]
+                                                        )
+                                                        connection.pending_body = (
+                                                            raw_part[remaining:]
+                                                        )
+                                                    data = bytes(chunk_buffer)
+                                                    if (
+                                                        is_prefetch
+                                                        and hasattr(
+                                                            self, "adaptive_prefetch"
+                                                        )
+                                                        and self.adaptive_prefetch.should_abort_prefetch(
+                                                            fetch_generation
+                                                        )
+                                                    ):
+                                                        self._invalidate_misaligned_connection(
+                                                            connection,
+                                                            chunk_start=chunk.start,
+                                                            chunk_size=chunk.size,
+                                                        )
+                                                        return
 
-                                            if not data:
-                                                # Signal the outer loop to refresh the URL
-                                                # before the next reconnect attempt.
-                                                needs_url_refresh = True
+                                                if not data:
+                                                    # Signal the outer loop to refresh the URL
+                                                    # before the next reconnect attempt.
+                                                    needs_url_refresh = True
 
-                                                raise EmptyDataException(
-                                                    range=(chunk.start, chunk.end)
-                                                )
-
-                                            expected_chunk_size = chunk.size
-                                            if (
-                                                chunk.start
-                                                < self.file_metadata.file_size
-                                            ):
-                                                expected_chunk_size = min(
-                                                    chunk.size,
-                                                    self.file_metadata.file_size
-                                                    - chunk.start,
-                                                )
-
-                                            if len(data) < expected_chunk_size:
-                                                logger.warning(
-                                                    self.build_log_message(
-                                                        f"Incomplete chunk read for {chunk}: expected {expected_chunk_size} bytes, got {len(data)} bytes; "
-                                                        "discarding partial chunk to prevent cache corruption"
-                                                    )
-                                                )
-                                                raise RecoverableMediaStreamException(
-                                                    EmptyDataException(
+                                                    raise EmptyDataException(
                                                         range=(chunk.start, chunk.end)
                                                     )
-                                                )
 
-                                            with benchmark(
-                                                log=lambda duration, label=chunk_label, range_label=chunk_range_label: (
-                                                    logger.log(
-                                                        "STREAM",
+                                                expected_chunk_size = chunk.size
+                                                if (
+                                                    chunk.start
+                                                    < self.file_metadata.file_size
+                                                ):
+                                                    expected_chunk_size = min(
+                                                        chunk.size,
+                                                        self.file_metadata.file_size
+                                                        - chunk.start,
+                                                    )
+
+                                                if len(data) < expected_chunk_size:
+                                                    logger.warning(
                                                         self.build_log_message(
-                                                            f"Processing chunk(s) #{range_label} {label} took {duration}s"
+                                                            f"Incomplete chunk read for {chunk}: expected {expected_chunk_size} bytes, got {len(data)} bytes; "
+                                                            "discarding partial chunk to prevent cache corruption"
+                                                        )
+                                                    )
+                                                    raise RecoverableMediaStreamException(
+                                                        EmptyDataException(
+                                                            range=(
+                                                                chunk.start,
+                                                                chunk.end,
+                                                            )
+                                                        )
+                                                    )
+
+                                                with benchmark(
+                                                    log=lambda duration, label=chunk_label, range_label=chunk_range_label: (
+                                                        logger.log(
+                                                            "STREAM",
+                                                            self.build_log_message(
+                                                                f"Processing chunk(s) #{range_label} {label} took {duration}s"
+                                                            ),
+                                                        )
+                                                        if self.enable_tracing
+                                                        else None
+                                                    )
+                                                ):
+                                                    connection.increment_sequential_chunks()
+
+                                                    cache_result = await self._cache_chunk(
+                                                        start=chunk.start,
+                                                        data=data,
+                                                        admission=(
+                                                            "prefetch"
+                                                            if is_prefetch
+                                                            and not self._delivery_registry.has_pending(
+                                                                chunk.start
+                                                            )
+                                                            else "demand"
                                                         ),
                                                     )
-                                                    if self.enable_tracing
-                                                    else None
-                                                )
-                                            ):
-                                                connection.increment_sequential_chunks()
-
-                                                cache_result = await self._cache_chunk(
-                                                    start=chunk.start,
-                                                    data=data,
-                                                    admission=(
-                                                        "prefetch"
-                                                        if is_prefetch
-                                                        and not self._delivery_registry.has_pending(
-                                                            chunk.start
+                                                    self._inflight_chunk = None
+                                                    if hasattr(
+                                                        self, "adaptive_prefetch"
+                                                    ):
+                                                        self.adaptive_prefetch.record_provider_fetch(
+                                                            monotonic() - fetch_started
                                                         )
-                                                        else "demand"
+
+                                                    from .cache import CachePutResult
+
+                                                    if cache_result in (
+                                                        CachePutResult.STORED_HOT,
+                                                        CachePutResult.STORED_WARM,
+                                                    ):
+                                                        chunk.emit_cache_signal()
+
+                                                    connection.current_read_position += len(
+                                                        data
+                                                    )
+                                                    stream_consumed = False
+
+                                                    position = (
+                                                        connection.current_read_position
+                                                    )
+                                                    if self._consumer_end is not None:
+                                                        self._update_runway_observation(
+                                                            self._consumer_end + 1
+                                                        )
+
+                                                    self.session_statistics.bytes_transferred += len(
+                                                        data
+                                                    )
+                                                    self.session_statistics.publish()
+                                            except trio.Cancelled:
+                                                if stream_consumed or getattr(
+                                                    getattr(
+                                                        connection, "response", None
                                                     ),
-                                                )
-                                                self._inflight_chunk = None
-                                                if hasattr(self, "adaptive_prefetch"):
-                                                    self.adaptive_prefetch.record_provider_fetch(
-                                                        monotonic() - fetch_started
-                                                    )
-
-                                                from .cache import CachePutResult
-
-                                                if cache_result in (
-                                                    CachePutResult.STORED_HOT,
-                                                    CachePutResult.STORED_WARM,
+                                                    "is_closed",
+                                                    False,
                                                 ):
-                                                    chunk.emit_cache_signal()
-
-                                                connection.current_read_position += len(
-                                                    data
-                                                )
-
-                                                position = (
-                                                    connection.current_read_position
-                                                )
-                                                if self._consumer_end is not None:
-                                                    self._update_runway_observation(
-                                                        self._consumer_end + 1
+                                                    self._invalidate_misaligned_connection(
+                                                        connection,
+                                                        chunk_start=chunk.start,
+                                                        chunk_size=chunk.size,
+                                                        prefer_pending_demand=True,
                                                     )
-
-                                                self.session_statistics.bytes_transferred += len(
-                                                    data
-                                                )
-                                                self.session_statistics.publish()
+                                                raise
 
                                 if seek_range:
-                                    await _process_chunks(seek_range.uncached_chunks)
+                                    seek_uncached = OrderedSet(
+                                        chunk
+                                        for chunk in seek_range.uncached_chunks
+                                        if not self._is_transient_ready(chunk.start)
+                                    )
+                                    await _process_chunks(seek_uncached)
                                     seek_range = None
 
-                                # Read.current_read is intentionally a latest-value
-                                # signal, not a queue. Drain every registered body
-                                # reservation first so a rapid subsequent read cannot
-                                # erase an earlier producer demand.
-                                for (
-                                    pending_start
-                                ) in self._delivery_registry.get_pending_starts():
-                                    pending_range = self.chunker.get_chunk_range(
-                                        position=pending_start, size=1
-                                    )
-                                    pending_chunks = pending_range.uncached_chunks
-                                    if not pending_chunks:
-                                        continue
-                                    first_pending = pending_chunks[0]
-                                    if (
-                                        connection.current_read_position
-                                        < first_pending.start
-                                    ):
-                                        connection.seek(chunk_range=pending_range)
-                                        break
-                                    if (
-                                        first_pending.start
-                                        < connection.current_read_position
-                                    ):
-                                        continue
-                                    await _process_chunks(OrderedSet([first_pending]))
-
-                                async for (
-                                    read
-                                ) in self.recent_reads.current_read.eventual_values(
-                                    lambda v: (
-                                        v is not None
-                                        and v.read_type in ("body_read", "cache_hit")
-                                    )
-                                ):
-                                    if not read:
-                                        raise ValueError(
-                                            self.build_log_message("No read available")
-                                        )
-
-                                    uncached_chunks = read.chunk_range.uncached_chunks
-
-                                    if len(uncached_chunks) > 0:
-                                        if self.enable_tracing:
-                                            logger.log(
-                                                "STREAM",
-                                                self.build_log_message(
-                                                    f"Received read event: {read} with uncached_chunks {uncached_chunks}"
-                                                ),
-                                            )
-
-                                        request_start, _ = (
-                                            read.chunk_range.request_range
-                                        )
-
-                                        if (
-                                            self.config.header_size
-                                            < uncached_chunks[0].start
-                                            < connection.start_position
-                                        ):
-                                            # Backward seek detection:
-                                            #
-                                            # If the requested start is before the start of the stream, we will always need to seek.
-                                            # This is because streams can only read forwards, so a new connection must be made.
-
-                                            if self.enable_tracing:
-                                                logger.log(
-                                                    "STREAM",
-                                                    self.build_log_message(
-                                                        f"Requested start {request_start} "
-                                                        f"is before current read position {connection.current_read_position} "
-                                                        f"for {self.file_metadata.path}. "
-                                                        f"Seeking to new start position {uncached_chunks[0].start}/{self.file_metadata.file_size}."
-                                                    ),
-                                                )
-
-                                            connection.seek(
-                                                chunk_range=read.chunk_range
-                                            )
-
-                                            break
-
-                                        if (
-                                            connection.current_read_position
-                                            < uncached_chunks[0].start
-                                        ):
-                                            # Forward seek detection:
-                                            #
-                                            # If the requested start is after the current read position, we need to seek forward.
-                                            # This is because streams cannot skip chunks of data, so a new connection must be made,
-                                            # to avoid requesting data that will be discarded and using unnecessary bandwidth.
-
-                                            if self.enable_tracing:
-                                                logger.log(
-                                                    "STREAM",
-                                                    self.build_log_message(
-                                                        f"Request chunk start {uncached_chunks[0].start} "
-                                                        f"is after current read position {connection.current_read_position} "
-                                                        f"for {self.file_metadata.path}. "
-                                                        f"Seeking to new start position {uncached_chunks[0].start}/{self.file_metadata.file_size}."
-                                                    ),
-                                                )
-
-                                            connection.seek(
-                                                chunk_range=read.chunk_range
-                                            )
-
-                                            break
-
-                                        await _process_chunks(uncached_chunks)
-
-                                    # Drain any other concurrently queued demands that arrived
-                                    # while processing this read before waiting for the next
-                                    # event, ensuring older or parallel demands are never starved.
+                                async def _drain_pending_demands() -> bool:
+                                    """Seek to or serve any pending foreground chunk before blocking/prefetching."""
                                     for (
                                         pending_start
                                     ) in self._delivery_registry.get_pending_starts():
@@ -1775,193 +2545,379 @@ class MediaStream:
                                         if not pending_chunks:
                                             continue
                                         first_pending = pending_chunks[0]
-                                        if (
-                                            connection.current_read_position
-                                            < first_pending.start
-                                        ):
-                                            connection.seek(chunk_range=pending_range)
-                                            break
-                                        if (
+                                        if self._is_transient_ready(
                                             first_pending.start
-                                            < connection.current_read_position
                                         ):
                                             continue
+                                        if (
+                                            connection.current_read_position
+                                            != first_pending.start
+                                        ):
+                                            connection.seek(chunk_range=pending_range)
+                                            self._protect_consumer(first_pending.start)
+                                            return True
                                         await _process_chunks(
                                             OrderedSet([first_pending])
                                         )
+                                        if connection.seek_required.value:
+                                            return True
+                                    return False
 
-                                    # Sequential playhead prefetch: fill ahead without
-                                    # blocking the current VFS read (already returned /
-                                    # waiting independently via is_cached).
-                                    consumer_end = getattr(self, "_consumer_end", None)
-                                    if consumer_end is None and hasattr(
-                                        read, "chunk_range"
+                                # Read.current_read is intentionally a latest-value
+                                # signal, not a queue. Drain every registered body
+                                # reservation first so a rapid subsequent read cannot
+                                # erase an earlier producer demand.
+                                if not await _drain_pending_demands():
+                                    async for (
+                                        read
+                                    ) in self.recent_reads.current_read.eventual_values(
+                                        lambda v: (
+                                            v is not None
+                                            and v.read_type
+                                            in ("body_read", "cache_hit")
+                                        )
                                     ):
-                                        consumer_end = getattr(
-                                            read.chunk_range,
-                                            "request_range",
-                                            (None, None),
-                                        )[1]
-                                    ap_manager = getattr(
-                                        self, "adaptive_prefetch", None
-                                    )
-                                    should_prefetch = (
-                                        ap_manager is None
-                                        or (
-                                            ap_manager.should_refill_prefetch()
-                                            if hasattr(
-                                                ap_manager,
-                                                "should_refill_prefetch",
-                                            )
-                                            else ap_manager.should_prefetch_now()
-                                        )
-                                        or ap_manager.get_effective_bitrate() <= 0
-                                        or (
-                                            hasattr(read, "chunk_range")
-                                            and self._is_sequential_cache_playback(
-                                                read.chunk_range
-                                            )
-                                        )
-                                    )
-                                    if (
-                                        self.config.prefetch_chunks > 0
-                                        and consumer_end is not None
-                                        and should_prefetch
-                                    ):
-                                        active_leases = 0
-                                        pool = getattr(self, "_http_pool", None)
-                                        if pool is not None:
-                                            try:
-                                                active_leases = pool.active_leases
-                                            except Exception:
-                                                pass
-
-                                        cache_usage = 0.0
-                                        cache_protected = 0.0
-                                        try:
-                                            from .cache import Cache
-
-                                            if Cache in di:
-                                                cache_inst: Any = di[Cache]
-                                                if hasattr(
-                                                    cache_inst, "usage_percentage"
-                                                ):
-                                                    u_val: Any = (
-                                                        cache_inst.usage_percentage
-                                                    )
-                                                    raw_u: Any = (
-                                                        u_val()
-                                                        if callable(u_val)
-                                                        else u_val
-                                                    )
-                                                    cache_usage = float(
-                                                        cast(float, raw_u)
-                                                    )
-                                                if hasattr(
-                                                    cache_inst,
-                                                    "protected_usage_percentage",
-                                                ):
-                                                    p_val: Any = (
-                                                        cache_inst.protected_usage_percentage
-                                                    )
-                                                    raw_p: Any = (
-                                                        p_val()
-                                                        if callable(p_val)
-                                                        else p_val
-                                                    )
-                                                    cache_protected = float(
-                                                        cast(float, raw_p)
-                                                    )
-                                        except Exception:
-                                            pass
-
-                                        prefetch_window = (
-                                            self.adaptive_prefetch.calculate_window(
-                                                active_leases=active_leases,
-                                                cache_usage_pct=cache_usage,
-                                                cache_protected_pct=cache_protected,
-                                            )
-                                            if hasattr(self, "adaptive_prefetch")
-                                            else self.config.prefetch_chunks
-                                        )
-
-                                        if prefetch_window > 0:
-                                            playhead_end = consumer_end
-                                            ahead = self.chunker.get_prefetch_uncached(
-                                                after_end=playhead_end,
-                                                count=prefetch_window,
-                                            )
-                                            if ahead:
-                                                prefetch_gen = (
-                                                    self.adaptive_prefetch.current_generation
-                                                    if hasattr(
-                                                        self, "adaptive_prefetch"
-                                                    )
-                                                    else None
+                                        if not read:
+                                            raise ValueError(
+                                                self.build_log_message(
+                                                    "No read available"
                                                 )
+                                            )
+
+                                        raw_uncached_chunks = (
+                                            read.chunk_range.uncached_chunks
+                                        )
+                                        uncached_chunks = OrderedSet(
+                                            chunk
+                                            for chunk in raw_uncached_chunks
+                                            if not self._is_transient_ready(chunk.start)
+                                        )
+
+                                        if len(uncached_chunks) > 0:
+                                            if self.enable_tracing:
+                                                logger.log(
+                                                    "STREAM",
+                                                    self.build_log_message(
+                                                        f"Received read event: {read} with uncached_chunks {uncached_chunks}"
+                                                    ),
+                                                )
+
+                                            request_start, _ = (
+                                                read.chunk_range.request_range
+                                            )
+                                            is_backward_seek = (
+                                                self.config.header_size
+                                                < uncached_chunks[0].start
+                                                < connection.current_read_position
+                                            )
+                                            is_forward_seek = (
+                                                connection.current_read_position
+                                                < uncached_chunks[0].start
+                                            )
+
+                                            if is_backward_seek or is_forward_seek:
+                                                # Backward/forward seek detection:
+                                                # streams can only read sequentially forward without skipping bytes,
+                                                # so reconnect at the first non-transient uncached chunk boundary.
+                                                seek_chunk_range = (
+                                                    read.chunk_range
+                                                    if uncached_chunks[0]
+                                                    == raw_uncached_chunks[0]
+                                                    else self.chunker.get_chunk_range(
+                                                        position=uncached_chunks[
+                                                            0
+                                                        ].start,
+                                                        size=max(
+                                                            1,
+                                                            uncached_chunks[-1].end
+                                                            - uncached_chunks[0].start
+                                                            + 1,
+                                                        ),
+                                                    )
+                                                )
+
                                                 if self.enable_tracing:
+                                                    reason = (
+                                                        f"Requested start {request_start} is before"
+                                                        if is_backward_seek
+                                                        else f"Request chunk start {uncached_chunks[0].start} is after"
+                                                    )
                                                     logger.log(
                                                         "STREAM",
                                                         self.build_log_message(
-                                                            f"Prefetching {len(ahead)} chunk(s) (window={prefetch_window}) "
-                                                            f"ahead of playhead@{playhead_end}"
+                                                            f"{reason} current read position {connection.current_read_position} "
+                                                            f"for {self.file_metadata.path}. "
+                                                            f"Seeking to new start position {uncached_chunks[0].start}/{self.file_metadata.file_size}."
                                                         ),
                                                     )
-                                                # Prefer contiguous fetch from connection tip;
-                                                # seek if gap to first prefetch chunk.
-                                                first = ahead[0]
-                                                if (
-                                                    connection.current_read_position
-                                                    < first.start
-                                                ):
-                                                    if (
-                                                        first.start
-                                                        - connection.current_read_position
-                                                        <= self.config.chunk_size * 2
-                                                    ):
-                                                        gap_range = self.chunker.get_chunk_range(
-                                                            position=connection.current_read_position,
-                                                            size=first.start
-                                                            - connection.current_read_position,
+
+                                                connection.seek(
+                                                    chunk_range=seek_chunk_range
+                                                )
+                                                self._protect_consumer(
+                                                    seek_chunk_range.position
+                                                )
+
+                                                break
+
+                                            await _process_chunks(uncached_chunks)
+                                            if connection.seek_required.value:
+                                                break
+
+                                        # Drain any other concurrently queued demands that arrived
+                                        # while processing this read before waiting for the next
+                                        # event, ensuring older or parallel demands are never starved.
+                                        if await _drain_pending_demands():
+                                            break
+
+                                        # Sequential playhead prefetch: fill ahead without
+                                        # blocking the current VFS read (already returned /
+                                        # waiting independently via is_cached).
+                                        consumer_end = getattr(
+                                            self, "_consumer_end", None
+                                        )
+                                        if consumer_end is None and hasattr(
+                                            read, "chunk_range"
+                                        ):
+                                            consumer_end = getattr(
+                                                read.chunk_range,
+                                                "request_range",
+                                                (None, None),
+                                            )[1]
+                                        ap_manager = getattr(
+                                            self, "adaptive_prefetch", None
+                                        )
+                                        should_prefetch = (
+                                            ap_manager is None
+                                            or (
+                                                ap_manager.should_refill_prefetch()
+                                                if hasattr(
+                                                    ap_manager,
+                                                    "should_refill_prefetch",
+                                                )
+                                                else ap_manager.should_prefetch_now()
+                                            )
+                                            or ap_manager.get_effective_bitrate() <= 0
+                                            or (
+                                                hasattr(read, "chunk_range")
+                                                and self._is_sequential_cache_playback(
+                                                    read.chunk_range
+                                                )
+                                            )
+                                        )
+                                        if (
+                                            self.config.prefetch_chunks > 0
+                                            and consumer_end is not None
+                                            and should_prefetch
+                                        ):
+                                            active_leases = 0
+                                            pool = getattr(self, "_http_pool", None)
+                                            if pool is not None:
+                                                try:
+                                                    active_leases = pool.active_leases
+                                                except Exception:
+                                                    pass
+
+                                            cache_usage, cache_protected = (
+                                                self._cache_pressure_percentages()
+                                            )
+
+                                            prefetch_window = (
+                                                self.adaptive_prefetch.calculate_window(
+                                                    active_leases=active_leases,
+                                                    cache_usage_pct=cache_usage,
+                                                    cache_protected_pct=cache_protected,
+                                                )
+                                                if hasattr(self, "adaptive_prefetch")
+                                                else self.config.prefetch_chunks
+                                            )
+
+                                            if prefetch_window > 0:
+                                                playhead_end = consumer_end
+                                                ahead = OrderedSet(
+                                                    chunk
+                                                    for chunk in self.chunker.get_prefetch_uncached(
+                                                        after_end=playhead_end,
+                                                        count=prefetch_window,
+                                                    )
+                                                    if not self._is_transient_ready(
+                                                        chunk.start
+                                                    )
+                                                )
+                                                if ahead:
+                                                    prefetch_gen = (
+                                                        self.adaptive_prefetch.current_generation
+                                                        if hasattr(
+                                                            self, "adaptive_prefetch"
                                                         )
-                                                        if gap_range.uncached_chunks:
+                                                        else None
+                                                    )
+                                                    if self.enable_tracing:
+                                                        logger.log(
+                                                            "STREAM",
+                                                            self.build_log_message(
+                                                                f"Prefetching {len(ahead)} chunk(s) (window={prefetch_window}) "
+                                                                f"ahead of playhead@{playhead_end}"
+                                                            ),
+                                                        )
+                                                    parallel_workers = getattr(
+                                                        self,
+                                                        "parallel_prefetch_workers",
+                                                        1,
+                                                    )
+                                                    wave_cap: int | None = None
+                                                    if (
+                                                        parallel_workers > 1
+                                                        and prefetch_gen is not None
+                                                        and self.config.chunk_size
+                                                        >= getattr(
+                                                            self.config,
+                                                            "block_size",
+                                                            128 * 1024,
+                                                        )
+                                                    ):
+                                                        wave_cap = max(
+                                                            parallel_workers * 2,
+                                                            parallel_workers
+                                                            * self._max_speculative_span_chunks(),
+                                                        )
+                                                    batch_ahead = (
+                                                        OrderedSet(
+                                                            list(ahead)[:wave_cap]
+                                                        )
+                                                        if wave_cap is not None
+                                                        and len(ahead) > wave_cap
+                                                        else ahead
+                                                    )
+                                                    # Prefer contiguous fetch from connection tip;
+                                                    # seek if gap to first prefetch chunk.
+                                                    first = batch_ahead[0]
+                                                    if (
+                                                        connection.current_read_position
+                                                        < first.start
+                                                    ):
+                                                        gap_bytes = (
+                                                            first.start
+                                                            - connection.current_read_position
+                                                        )
+                                                        gap_range = (
+                                                            self.chunker.get_chunk_range(
+                                                                position=connection.current_read_position,
+                                                                size=gap_bytes,
+                                                            )
+                                                            if gap_bytes
+                                                            <= self.config.chunk_size
+                                                            * 2
+                                                            else None
+                                                        )
+                                                        if (
+                                                            gap_range is not None
+                                                            and gap_range.uncached_chunks
+                                                        ):
                                                             prefetched = await self._run_opportunistic_prefetch(
                                                                 gap_range.uncached_chunks,
                                                                 _process_chunks,
                                                                 label="Prefetch gap-fill",
                                                                 prefetch_gen=prefetch_gen,
                                                             )
-                                                            if not prefetched:
+                                                            if (
+                                                                not prefetched
+                                                                or connection.seek_required.value
+                                                            ):
                                                                 break
-                                                    else:
-                                                        connection.seek(
-                                                            chunk_range=self.chunker.get_chunk_range(
-                                                                position=first.start,
-                                                                size=first.size,
+                                                        else:
+                                                            # Avoid tearing down the primary HTTP stream
+                                                            # just to fetch a 1-2 chunk tail edge when
+                                                            # speculative workers already filled runway ahead.
+                                                            footer_limit = getattr(
+                                                                self.chunker,
+                                                                "footer_start",
+                                                                self.file_metadata.file_size,
                                                             )
+                                                            at_eof_horizon = (
+                                                                playhead_end
+                                                                + (prefetch_window + 1)
+                                                                * self.config.chunk_size
+                                                                >= footer_limit
+                                                            )
+                                                            effective_batch = (
+                                                                min(
+                                                                    prefetch_window,
+                                                                    wave_cap,
+                                                                )
+                                                                if wave_cap is not None
+                                                                else prefetch_window
+                                                            )
+                                                            min_batch = (
+                                                                min(
+                                                                    effective_batch,
+                                                                    max(
+                                                                        parallel_workers,
+                                                                        effective_batch
+                                                                        // 2,
+                                                                    ),
+                                                                )
+                                                                if wave_cap is not None
+                                                                else min(
+                                                                    prefetch_window,
+                                                                    max(
+                                                                        parallel_workers
+                                                                        * 2,
+                                                                        prefetch_window
+                                                                        // 2,
+                                                                    ),
+                                                                )
+                                                            )
+                                                            cached_runway_chunks = max(
+                                                                0,
+                                                                (
+                                                                    first.start
+                                                                    - (playhead_end + 1)
+                                                                )
+                                                                // max(
+                                                                    1,
+                                                                    self.config.chunk_size,
+                                                                ),
+                                                            )
+                                                            if (
+                                                                parallel_workers > 1
+                                                                and not at_eof_horizon
+                                                                and cached_runway_chunks
+                                                                >= min_batch
+                                                                and len(batch_ahead)
+                                                                < min_batch
+                                                            ):
+                                                                continue
+
+                                                            connection.seek(
+                                                                chunk_range=self.chunker.get_chunk_range(
+                                                                    position=first.start,
+                                                                    size=first.size,
+                                                                )
+                                                            )
+                                                            break
+                                                    if (
+                                                        parallel_workers > 1
+                                                        and prefetch_gen is not None
+                                                    ):
+                                                        await self._parallel_prefetch(
+                                                            batch_ahead,
+                                                            prefetch_gen,
+                                                            _process_chunks,
                                                         )
-                                                        break
-                                                parallel_workers = getattr(
-                                                    self, "parallel_prefetch_workers", 1
-                                                )
-                                                if (
-                                                    parallel_workers > 1
-                                                    and prefetch_gen is not None
-                                                ):
-                                                    await self._parallel_prefetch(
-                                                        ahead,
-                                                        prefetch_gen,
-                                                        _process_chunks,
-                                                    )
-                                                else:
-                                                    prefetched = await self._run_opportunistic_prefetch(
-                                                        ahead,
-                                                        _process_chunks,
-                                                        label="Prefetch",
-                                                        prefetch_gen=prefetch_gen,
-                                                    )
-                                                    if not prefetched:
-                                                        break
+                                                        if (
+                                                            connection.seek_required.value
+                                                        ):
+                                                            break
+                                                    else:
+                                                        prefetched = await self._run_opportunistic_prefetch(
+                                                            ahead,
+                                                            _process_chunks,
+                                                            label="Prefetch",
+                                                            prefetch_gen=prefetch_gen,
+                                                        )
+                                                        if not prefetched:
+                                                            break
 
                             position = connection.current_read_position
                             seek_range = connection.seek_range
@@ -2004,7 +2960,38 @@ class MediaStream:
                         # loop forever on a dead debrid link.
                         if needs_url_refresh and not url_refresh_attempted:
                             url_refresh_attempted = True
-                            await self._refresh_download_url()
+                            try:
+                                await self._refresh_download_url()
+                            except DebridServiceLinkUnavailable as refresh_err:
+                                logger.exception(
+                                    self.build_log_message(
+                                        f"Fatal URL refresh failure from stream: {refresh_err}"
+                                    )
+                                )
+                                if hasattr(self, "_stream_error"):
+                                    self._stream_error.value = refresh_err
+                                if not has_started:
+                                    task_status.started()
+                                    has_started = True
+                                break
+                            except Exception as refresh_err:
+                                logger.warning(
+                                    self.build_log_message(
+                                        f"URL refresh during recovery failed: {refresh_err}"
+                                    )
+                                )
+
+                        # Bug-A fix: if >= 16 MiB of healthy bytes were delivered since
+                        # the last time attempt_count was reset, treat the error as fresh
+                        # and reset the budget.  This prevents 4 transient CDN glitches
+                        # spread over a long session from permanently killing the stream.
+                        _transferred_now = self.session_statistics.bytes_transferred
+                        if (
+                            _transferred_now - _bytes_at_error_reset
+                            >= _HEALTHY_RESET_BYTES
+                        ):
+                            attempt_count = 0
+                            _bytes_at_error_reset = _transferred_now
 
                         should_retry = await self._retry_with_backoff(
                             attempt_count,
@@ -2040,6 +3027,9 @@ class MediaStream:
                             )
                         ):
                             attempt_count = 0
+                            _bytes_at_error_reset = (
+                                self.session_statistics.bytes_transferred
+                            )
                             continue
 
                         self._set_recovery_state(
@@ -2054,6 +3044,9 @@ class MediaStream:
                         # All retries exhausted — reset attempt count so the next
                         # connection attempt (after break/restart) starts fresh.
                         attempt_count = 0
+                        _bytes_at_error_reset = (
+                            self.session_statistics.bytes_transferred
+                        )
                         if hasattr(self, "_stream_error"):
                             self._stream_error.value = e.original_exception
 
@@ -2114,7 +3107,7 @@ class MediaStream:
                 response=response,
                 start_position=chunk_aligned_start,
                 current_read_position=chunk_aligned_start,
-                reader=response.aiter_raw(),
+                reader=_iter_raw_chunks(response),
             )
             self._active_stream_connection = stream_connection
 
@@ -2133,6 +3126,9 @@ class MediaStream:
                 yield stream_connection
             finally:
                 self._inflight_chunk = None
+                spec_chunks = getattr(self, "_speculative_inflight_chunks", None)
+                if spec_chunks is not None:
+                    spec_chunks.clear()
                 if self._active_stream_connection is stream_connection:
                     self._active_stream_connection = None
 
@@ -2142,6 +3138,9 @@ class MediaStream:
         # Fence even an idle/cache-only stream before any further refill.
         self.is_killed.value = True
         self._inflight_chunk = None
+        spec_chunks = getattr(self, "_speculative_inflight_chunks", None)
+        if spec_chunks is not None:
+            spec_chunks.clear()
         self._producer_claims.wake_all()
         await self._stop_speculative_workers()
         self._set_recovery_state(StreamRecoveryPhase.IDLE)
@@ -2337,6 +3336,7 @@ class MediaStream:
             elif (
                 read_type == "cache_hit"
                 and foreground
+                and not self.is_streaming.value
                 and (
                     getattr(self, "adaptive_prefetch", None) is None
                     or (
@@ -2352,23 +3352,7 @@ class MediaStream:
                 )
             ):
                 _, playhead_end = chunk_range.request_range
-                cache_usage = 0.0
-                cache_protected = 0.0
-                try:
-                    from .cache import Cache
-
-                    if Cache in di:
-                        cache_inst: Any = di[Cache]
-                        if hasattr(cache_inst, "usage_percentage"):
-                            u_val: Any = cache_inst.usage_percentage
-                            raw_u: Any = u_val() if callable(u_val) else u_val
-                            cache_usage = float(cast(float, raw_u))
-                        if hasattr(cache_inst, "protected_usage_percentage"):
-                            p_val: Any = cache_inst.protected_usage_percentage
-                            raw_p: Any = p_val() if callable(p_val) else p_val
-                            cache_protected = float(cast(float, raw_p))
-                except Exception:
-                    pass
+                cache_usage, cache_protected = self._cache_pressure_percentages()
 
                 ahead_count = (
                     self.adaptive_prefetch.calculate_window(
@@ -2441,13 +3425,71 @@ class MediaStream:
 
         return False
 
+    def _is_transient_ready(self, start: int) -> bool:
+        """Return True if an in-memory transient payload is already ready at start."""
+        registry = getattr(self, "_delivery_registry", None)
+        if isinstance(registry, _DeliveryRegistry):
+            delivery = registry.get_entry(start)
+            return (
+                delivery is not None
+                and delivery.state == _DeliveryState.READY_TRANSIENT
+            )
+        get_entry = getattr(registry, "get_entry", None)
+        if not callable(get_entry):
+            return False
+        delivery_obj: Any = cast(Callable[[int], Any], get_entry)(start)
+        return (
+            delivery_obj is not None
+            and getattr(delivery_obj, "state", None) == _DeliveryState.READY_TRANSIENT
+        )
+
     def _protect_consumer(self, request_start: int) -> None:
         """Metadata probes must not move the foreground lease window."""
-        # Protect active playhead lookback and lookahead chunks in VFS cache
+        # Protect active playhead lookback and lookahead chunks in VFS cache.
+        # Throttle reconciliation to body-chunk boundary transitions or >= 5s intervals
+        # so 128 KiB FUSE slice reads inside the same chunk do not repeatedly
+        # recompute SHA-1 keys and rebuild hundreds of StreamLease entries under _thread_lock.
         try:
             from .cache import Cache
 
             if Cache in di and hasattr(self, "stream_id"):
+                chunker = getattr(self, "chunker", None)
+                chunk_size = getattr(chunker, "chunk_size", 0)
+                header_size = max(
+                    0,
+                    int(
+                        getattr(
+                            getattr(self, "config", None),
+                            "header_size",
+                            getattr(chunker, "header_size", 0),
+                        )
+                        or 0
+                    ),
+                )
+                footer_start = getattr(chunker, "footer_start", None)
+                if isinstance(chunk_size, int) and chunk_size > 0:
+                    if request_start < header_size:
+                        bucket = -1
+                    elif (
+                        isinstance(footer_start, int) and request_start >= footer_start
+                    ):
+                        bucket = -2
+                    else:
+                        bucket = (request_start - header_size) // chunk_size
+                else:
+                    bucket = None
+                now = monotonic()
+                last_bucket = getattr(self, "_last_protected_bucket", None)
+                last_at = getattr(self, "_last_protected_at", None)
+                if (
+                    bucket is not None
+                    and last_bucket == bucket
+                    and last_at is not None
+                    and (now - last_at) < 5.0
+                ):
+                    return
+                self._last_protected_bucket = bucket
+                self._last_protected_at = now
                 max_prefetch_chunks = (
                     self.adaptive_prefetch.config.max_window_chunks
                     if hasattr(self, "adaptive_prefetch")
@@ -2653,6 +3695,13 @@ class MediaStream:
             should_cache=False,
         )
 
+    def _request_http_timeout(self) -> httpx.Timeout:
+        """Apply this handle's connection budget without mutating pooled clients."""
+        config = getattr(self, "config", None)
+        return stream_http_timeout(
+            connect_timeout=getattr(config, "connect_timeout_seconds", None)
+        )
+
     @asynccontextmanager
     async def establish_connection(
         self,
@@ -2702,6 +3751,8 @@ class MediaStream:
                 if playback_telemetry_collector.is_media_foreground(
                     self.file_metadata.path
                 ):
+                    return "foreground"
+                if request_kind == "body" and self._is_foreground_eligible():
                     return "foreground"
             except Exception:
                 pass
@@ -2772,6 +3823,7 @@ class MediaStream:
                     async with client.stream(
                         method="GET",
                         url=request_url,
+                        timeout=self._request_http_timeout(),
                         headers=headers,
                         extensions=extensions,
                     ) as stream:
@@ -2848,7 +3900,7 @@ class MediaStream:
                     HTTPStatus.GONE,
                     HTTPStatus.SERVICE_UNAVAILABLE,
                 ):
-                    # File can't be found at this URL; try refreshing the URL once
+                    # File can't be found or temporary 503 at this URL; try refreshing once
                     if transport_attempt == 0:
                         failed_url = self.target_url.value
                         has_fresh_url = await self._refresh_download_url(
@@ -3391,22 +4443,17 @@ class MediaStream:
             admission=admission,
         )
 
-        if (
-            result == CachePutResult.SKIPPED_PREFETCH_PRESSURE
-            and self._delivery_registry.has_pending(start)
+        if result in (
+            CachePutResult.SKIPPED_PREFETCH_PRESSURE,
+            CachePutResult.REFUSED_PHYSICAL_PRESSURE,
         ):
-            # A foreground reader can arrive while speculative admission awaits
-            # the cache shard. Deliver the same bytes; never issue another fetch.
-            await self._delivery_registry.publish(start=start, payload=data)
-
-        if result == CachePutResult.REFUSED_PHYSICAL_PRESSURE:
             # Persistent cache cannot admit this chunk. Publish bytes directly
-            # into the delivery registry so waiting readers get the data without
-            # issuing a second HTTP request (one-provider-fetch invariant).
+            # into the delivery registry so waiting or upcoming readers get the
+            # data without issuing a second HTTP request (one-provider-fetch invariant).
             await self._delivery_registry.publish(start=start, payload=data)
             logger.debug(
                 self.build_log_message(
-                    f"Cache admission refused for start={start} ({len(data)} bytes); "
+                    f"Cache admission refused/skipped for start={start} ({len(data)} bytes); "
                     "published to transient delivery registry"
                 )
             )
