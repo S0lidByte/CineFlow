@@ -525,15 +525,20 @@ class Downloader(Runner[None, DownloaderBase]):
     ) -> Sequence[tuple[int, int]] | None:
         if not file_overrides or not file.filename:
             return None
-        exact = file_overrides.get((file.file_id, file.filename)) or file_overrides.get(
-            (None, file.filename)
-        )
+        exact = file_overrides.get((file.file_id, file.filename))
         if exact is not None:
             return exact
+        idless = file_overrides.get((None, file.filename))
+        if idless is not None:
+            return idless
         if file.file_id is None:
-            for (_fid, fname), targets in file_overrides.items():
-                if fname == file.filename:
-                    return targets
+            matches = [
+                targets
+                for (_fid, fname), targets in file_overrides.items()
+                if fname == file.filename
+            ]
+            if len(matches) == 1:
+                return matches[0]
         return None
 
     def update_item_attributes(
@@ -1213,6 +1218,7 @@ class Downloader(Runner[None, DownloaderBase]):
         file_overrides: (
             Mapping[tuple[int | None, str], Sequence[tuple[int, int]]] | None
         ) = None,
+        idless_filenames: Collection[str] | None = None,
     ) -> bool:
         """
         Manually start a download for a specific stream.
@@ -1241,16 +1247,41 @@ class Downloader(Runner[None, DownloaderBase]):
             return False
 
         has_explicit_ids = file_ids is not None and len(file_ids) > 0
-        has_explicit_names = bool(selected_filenames)
-        if container and container.files and (has_explicit_ids or has_explicit_names):
+        allowed_idless_names: set[str]
+        if idless_filenames is not None:
+            allowed_idless_names = set(idless_filenames)
+        elif not has_explicit_ids and selected_filenames:
+            allowed_idless_names = set(selected_filenames)
+        else:
+            allowed_idless_names = set()
+        has_idless_names = bool(allowed_idless_names)
+        if container and container.files and (has_explicit_ids or has_idless_names):
             allowed_ids = set(file_ids or [])
-            allowed_names = set(selected_filenames or ())
-            # Preserve ID 0 (int) and filter ID-less providers (e.g. AllDebrid) by filename
+            # Reject ambiguous duplicate filenames before linking when selection had no file_id
+            idless_match_counts: dict[str, int] = {}
+            for f in container.files:
+                if f.filename in allowed_idless_names and (
+                    f.file_id is None or f.file_id not in allowed_ids
+                ):
+                    idless_match_counts[f.filename] = (
+                        idless_match_counts.get(f.filename, 0) + 1
+                    )
+            ambiguous = sorted(
+                fname for fname, count in idless_match_counts.items() if count > 1
+            )
+            if ambiguous:
+                raise ValueError(
+                    "Ambiguous manual file selection for duplicate filenames without file_id: "
+                    + ", ".join(ambiguous)
+                )
+
+            # Match by explicit ID when selection supplied an ID, and by filename when selection
+            # had no ID (even if the provider now assigns a numeric file_id to that file).
             container.files = [
                 f
                 for f in container.files
                 if (f.file_id is not None and f.file_id in allowed_ids)
-                or (f.file_id is None and f.filename in allowed_names)
+                or (f.filename in allowed_idless_names)
             ]
 
         logger.info(
