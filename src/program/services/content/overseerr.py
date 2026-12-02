@@ -75,6 +75,7 @@ class Overseerr(Runner[OverseerrModel]):
                 if not item_exists_by_any_id(
                     tvdb_id=overseerr_item.tvdb_id,
                     tmdb_id=overseerr_item.tmdb_id,
+                    imdb_id=overseerr_item.imdb_id,
                     item_type=(
                         "show"
                         if (isinstance(overseerr_item, Show) or overseerr_item.tvdb_id)
