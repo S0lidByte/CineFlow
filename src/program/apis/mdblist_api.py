@@ -1,9 +1,17 @@
-from typing import Literal
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Literal
 
 from loguru import logger
 from pydantic import BaseModel, StrictInt, StrictStr
 
 from program.utils.request import SmartSession
+
+if TYPE_CHECKING:
+    from schemas.mdblist import (
+        GetListItems200ResponseMoviesInner,
+        GetListItemsByName200ResponseShowsInner,
+    )
 
 
 class MdblistAPIError(Exception):
@@ -68,7 +76,14 @@ class MdblistAPI:
 
         return GetMyLimits200Response.from_dict(response.json())
 
-    def list_items_by_id(self, list_id: int):
+    def list_items_by_id(
+        self, list_id: int
+    ) -> (
+        list[
+            GetListItems200ResponseMoviesInner | GetListItemsByName200ResponseShowsInner
+        ]
+        | None
+    ):
         """Wrapper for mdblist api method 'List items'"""
 
         from schemas.mdblist import (
@@ -85,9 +100,17 @@ class MdblistAPI:
 
         data = GetListItemsByName200Response.from_dict(response.json())
 
-        assert data and data.movies and data.shows
+        if not data:
+            return []
 
-        return [*data.movies, *data.shows]
+        items: list[
+            GetListItems200ResponseMoviesInner | GetListItemsByName200ResponseShowsInner
+        ] = []
+        if data.movies:
+            items.extend(data.movies)
+        if data.shows:
+            items.extend(data.shows)
+        return items
 
     def list_items_by_url(self, url: str):
         """Gets list items from a given mdblist url"""

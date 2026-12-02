@@ -16,6 +16,7 @@ from RTN import (
 )
 from RTN.exceptions import GarbageTorrent
 from RTN.models import SettingsModel
+from RTN.parser import get_lev_ratio  # pyright: ignore[reportUnknownVariableType]
 
 from program.media.item import Episode, MediaItem, Movie, Season, Show
 from program.media.stream import Stream
@@ -401,6 +402,41 @@ def _apply_anime_extras_dubbed_soft_opt_in(
     return relaxed
 
 
+def _compute_true_lev_ratio(
+    parsed_title: str,
+    correct_title: str,
+    aliases: dict[str, list[str]],
+) -> float:
+    """Return max RTN Levenshtein ratio of parsed_title against true item names."""
+
+    if not parsed_title or not correct_title:
+        return 0.0
+    try:
+        return float(
+            get_lev_ratio(
+                correct_title,
+                parsed_title,
+                threshold=0.0,
+                aliases=aliases,
+            )
+        )
+    except ValueError:
+        return 0.0
+
+
+def _matches_arc_prefix(name: str, norm_parsed: str) -> bool:
+    """Strictly verify that norm_parsed is a multi-word arc continuation of name."""
+
+    if norm_parsed == name:
+        return True
+
+    core_name = re.sub(r"^(?:the|a|an)\s+", "", name)
+    if len(core_name.split()) < 2 or len(core_name) < 8:
+        return False
+
+    return norm_parsed.startswith(f"{name} ")
+
+
 def _should_retry_with_title_alias(
     error: GarbageTorrent,
     *,
@@ -411,11 +447,11 @@ def _should_retry_with_title_alias(
 ) -> str | None:
     """Return a candidate title alias when a title mismatch is caused by arc subtitles.
 
-    For anime and series releases with arc/sub-season titles in release names
-    (e.g., 'Super Dragon Ball Heroes Big Bang Mission'), RTN's parser extracts
-    the arc subtitle as part of parsed_title. When parsed_title contains or
-    is contained by correct_title (or any known alias), return parsed_title so
-    ranking can retry with the arc subtitle accepted.
+    For anime and multi-word series releases with arc/sub-season titles in release
+    names (e.g., 'Super Dragon Ball Heroes Big Bang Mission'), RTN's parser extracts
+    the arc subtitle as part of parsed_title. Require a strict prefix word-boundary
+    match against a multi-word known title (>= 2 words, >= 8 chars) and a minimum
+    similarity floor so short titles like 'Lost' never accept 'Lost in Space'.
     """
 
     if "does not match the correct title" not in str(error):
@@ -437,15 +473,16 @@ def _should_retry_with_title_alias(
     known = _collect_item_alias_names(correct_title, aliases)
     norm_parsed = _normalize_alias_title(parsed_title)
 
-    if not norm_parsed:
+    if not norm_parsed or not known:
         return None
 
-    for name in known:
-        if len(name) >= 4:
-            if name in norm_parsed or norm_parsed in name:
-                return parsed_title
+    if not any(_matches_arc_prefix(name, norm_parsed) for name in known):
+        return None
 
-    return None
+    if _compute_true_lev_ratio(parsed_title, correct_title, aliases) < 0.55:
+        return None
+
+    return parsed_title
 
 
 def _rank_with_language_compat(
@@ -459,8 +496,10 @@ def _rank_with_language_compat(
     aliases: dict[str, list[str]],
     item: MediaItem | object | None = None,
 ) -> Torrent:
+    original_aliases = aliases
     current_aliases = aliases
     title_alias = None
+    true_lev_ratio: float | None = None
 
     try:
         return rtn_instance.rank(
@@ -475,11 +514,16 @@ def _rank_with_language_compat(
             e,
             item=item,
             correct_title=correct_title,
-            aliases=current_aliases,
+            aliases=original_aliases,
             raw_title=raw_title,
         )
         if title_alias:
-            current_aliases = {k: list(v) for k, v in current_aliases.items()}
+            true_lev_ratio = _compute_true_lev_ratio(
+                title_alias,
+                correct_title,
+                original_aliases,
+            )
+            current_aliases = {k: list(v) for k, v in original_aliases.items()}
             xx_list = current_aliases.setdefault("xx", [])
             if title_alias not in xx_list:
                 xx_list.append(title_alias)
@@ -487,12 +531,17 @@ def _rank_with_language_compat(
                 f"Retrying ranking with title arc alias '{title_alias}' for {correct_title!r}"
             )
             try:
-                return rtn_instance.rank(
+                ranked = rtn_instance.rank(
                     raw_title=raw_title,
                     infohash=infohash,
                     correct_title=correct_title,
                     remove_trash=remove_trash,
                     aliases=current_aliases,
+                )
+                return ranked.model_copy(
+                    update={
+                        "lev_ratio": round(min(ranked.lev_ratio, true_lev_ratio), 4)
+                    }
                 )
             except GarbageTorrent as inner_e:
                 e = inner_e
@@ -517,13 +566,18 @@ def _rank_with_language_compat(
                 "Treating untagged release as English for language-required "
                 f"ranking: {raw_title}"
             )
-        return relaxed_rtn.rank(
+        ranked = relaxed_rtn.rank(
             raw_title=raw_title,
             infohash=infohash,
             correct_title=correct_title,
             remove_trash=remove_trash,
             aliases=current_aliases,
         )
+        if true_lev_ratio is not None:
+            ranked = ranked.model_copy(
+                update={"lev_ratio": round(min(ranked.lev_ratio, true_lev_ratio), 4)}
+            )
+        return ranked
 
 
 def get_ranking_overrides(
@@ -644,6 +698,37 @@ def _prepare_rtn_ranking_context(
     aliases = _resolve_scrape_aliases(item, active_settings)
 
     return rtn_instance, active_settings, correct_title, aliases
+
+
+def _required_episodes_for_pack(episodes: list[Episode]) -> list[Episode]:
+    """Return aired episodes for pack validation when air dates are populated."""
+
+    released = [episode for episode in episodes if episode.is_released]
+    if released:
+        return released
+    if any(episode.aired_at is not None for episode in episodes):
+        return []
+    return list(episodes)
+
+
+def _season_is_explicitly_unreleased(season: Season) -> bool:
+    """Return True when season metadata shows no episode has aired yet."""
+
+    if season.is_released or any(ep.is_released for ep in season.episodes):
+        return False
+    return season.aired_at is not None or any(
+        ep.aired_at is not None for ep in season.episodes
+    )
+
+
+def _required_seasons_for_show_pack(seasons: list[Season]) -> list[Season]:
+    """Return non-special, released (or undated) seasons for Show pack validation."""
+
+    non_specials = [season for season in seasons if season.number != 0]
+    candidates = non_specials if non_specials else list(seasons)
+    return [
+        season for season in candidates if not _season_is_explicitly_unreleased(season)
+    ]
 
 
 def _streams_from_torrents(
@@ -794,15 +879,16 @@ def _accumulate_ranked_torrents(
                     funnel.record_content_filter()
                 continue
 
-            # make sure all of the item seasons are present in the torrent.
+            # make sure all released non-special item seasons are present in the torrent.
             # FIX-11: Only enforce this check when torrent.data.seasons is populated.
             # "Complete Series" releases often carry no season tags, so
             # `season.number in []` always returns False and valid packs get rejected.
+            required_seasons = _required_seasons_for_show_pack(item.seasons)
             if (
                 not manual
                 and torrent.data.seasons
                 and not all(
-                    season.number in torrent.data.seasons for season in item.seasons
+                    season.number in torrent.data.seasons for season in required_seasons
                 )
             ):
                 logger.trace(
@@ -813,10 +899,13 @@ def _accumulate_ranked_torrents(
                 continue
 
             if not manual and torrent.data.episodes and not torrent.data.seasons:
-                if len(item.seasons) == 1:
+                if len(required_seasons) == 1:
+                    required_episodes = _required_episodes_for_pack(
+                        required_seasons[0].episodes
+                    )
                     if not all(
                         episode.number in torrent.data.episodes
-                        for episode in item.seasons[0].episodes
+                        for episode in required_episodes
                     ):
                         logger.trace(
                             f"Skipping torrent with incorrect number of episodes for {item.log_string}: {raw_title}"
@@ -824,7 +913,7 @@ def _accumulate_ranked_torrents(
                         if funnel is not None:
                             funnel.record_content_filter()
                         continue
-                else:
+                elif len(required_seasons) > 1:
                     # Multi-season show: a seasonless episode pack cannot cover all seasons
                     logger.trace(
                         f"Skipping seasonless episode pack for multi-season show {item.log_string}: {raw_title}"
@@ -834,13 +923,17 @@ def _accumulate_ranked_torrents(
                     continue
 
         if isinstance(item, Season):
+            # disregard torrents with incorrect season number
+            # Gate on torrent.data.seasons being non-empty: season-less releases (e.g.
+            # "Complete Series", anime without SXX tags) should not be rejected here.
+            # The earlier check already handles explicit wrong seasons.
             if (
                 not manual
                 and torrent.data.seasons
                 and item.number not in torrent.data.seasons
             ):
                 logger.trace(
-                    f"Skipping torrent with no seasons or incorrect season number for {item.log_string}: {raw_title}"
+                    f"Skipping torrent with incorrect season number for {item.log_string}: {raw_title}"
                 )
                 if funnel is not None:
                     funnel.record_content_filter()
@@ -856,27 +949,13 @@ def _accumulate_ranked_torrents(
                     funnel.record_content_filter()
                 continue
 
-            # disregard torrents with incorrect season number
-            # Gate on torrent.data.seasons being non-empty: season-less releases (e.g.
-            # "Complete Series", anime without SXX tags) should not be rejected here.
-            # The earlier check at line 697-708 already handles explicit wrong seasons.
-            if (
-                not manual
-                and torrent.data.seasons
-                and item.number not in torrent.data.seasons
-            ):
-                logger.trace(
-                    f"Skipping incorrect season torrent for {item.log_string}: {raw_title}"
-                )
-                if funnel is not None:
-                    funnel.record_content_filter()
-                continue
-
+            required_episodes = _required_episodes_for_pack(item.episodes)
             if (
                 not manual
                 and torrent.data.episodes
                 and not all(
-                    episode.number in torrent.data.episodes for episode in item.episodes
+                    episode.number in torrent.data.episodes
+                    for episode in required_episodes
                 )
             ):
                 logger.trace(

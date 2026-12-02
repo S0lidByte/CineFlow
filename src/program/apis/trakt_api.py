@@ -251,18 +251,27 @@ class TraktAPI:
                     raw_json if isinstance(raw_json, list) else [raw_json],
                 )
 
-                pagination_page_header = response.headers.get("X-Pagination-Page")
-                pagination_page_count_header = response.headers.get(
-                    "X-Pagination-Page-Count"
+                def _parse_pos_int(raw: str | None) -> int | None:
+                    if raw is None:
+                        return None
+                    text = raw.strip()
+                    if text.isdigit():
+                        parsed = int(text)
+                        return parsed if parsed > 0 else None
+                    return None
+
+                pagination_page = _parse_pos_int(
+                    response.headers.get("X-Pagination-Page")
+                )
+                pagination_page_count = _parse_pos_int(
+                    response.headers.get("X-Pagination-Page-Count")
                 )
 
-                assert pagination_page_count_header
-                assert pagination_page_header
-
-                pagination_page_count = int(pagination_page_count_header)
-                pagination_page = int(pagination_page_header)
-
-                has_next_page = pagination_page < pagination_page_count
+                has_next_page = (
+                    pagination_page < pagination_page_count
+                    if pagination_page is not None and pagination_page_count is not None
+                    else False
+                )
 
                 validated_data: list[DataModel] = []
                 for item in raw_items:

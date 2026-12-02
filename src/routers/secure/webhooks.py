@@ -9,7 +9,7 @@ from loguru import logger
 from pydantic import BaseModel
 
 from program.apis.trakt_api import TraktAPI
-from program.media.item import MediaItem
+from program.media.item import Movie, Show
 from program.program import Program
 from program.services.content.overseerr import Overseerr
 from program.settings import settings_manager
@@ -234,23 +234,30 @@ async def overseerr(request: Request) -> OverseerrWebhookResponse:
             )
 
         item_type = req.media.media_type
+        tmdb_id = str(req.media.tmdbId) if req.media.tmdbId else None
+        tvdb_id = str(req.media.tvdbId) if req.media.tvdbId else None
+        imdb_id = req.media.imdbId or None
+        overseerr_id = req.request.request_id if req.request else None
 
         new_item = None
 
-        if item_type == "movie":
-            new_item = MediaItem(
+        if item_type == "movie" and (tmdb_id or imdb_id):
+            new_item = Movie(
                 {
-                    "tmdb_id": req.media.tmdbId,
+                    "tmdb_id": tmdb_id,
+                    "imdb_id": imdb_id,
                     "requested_by": "overseerr",
-                    "overseerr_id": req.request.request_id if req.request else None,
+                    "overseerr_id": overseerr_id,
                 }
             )
-        elif item_type == "tv":
-            new_item = MediaItem(
+        elif item_type == "tv" and (tvdb_id or tmdb_id or imdb_id):
+            new_item = Show(
                 {
-                    "tvdb_id": req.media.tvdbId,
+                    "tvdb_id": tvdb_id,
+                    "tmdb_id": tmdb_id,
+                    "imdb_id": imdb_id,
                     "requested_by": "overseerr",
-                    "overseerr_id": req.request.request_id if req.request else None,
+                    "overseerr_id": overseerr_id,
                 }
             )
 

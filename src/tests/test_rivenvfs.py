@@ -228,6 +228,129 @@ def test_readdir_empty_directory(mock_vfs):
     trio.run(_run)
 
 
+def test_readdir_skips_concurrently_unlinked_child_without_enoent(mock_vfs):
+    """readdir must skip entries that raise ENOENT during getattr without failing the listing (BUG-POST-2)."""
+
+    async def _run() -> None:
+        fh = pyfuse3.FileHandleT(300)
+        dir_node = VFSDirectory(
+            name="test_dir",
+            inode=pyfuse3.InodeT(300),
+            parent=mock_vfs._root,
+        )
+        child_deleted = VFSFile(
+            name="deleted.mkv",
+            inode=pyfuse3.InodeT(301),
+            parent=dir_node,
+            original_filename="deleted.mkv",
+            file_size=1000,
+            created_at="2020-01-01T00:00:00",
+            updated_at="2020-01-01T00:00:00",
+            entry_type="file",
+        )
+        child_active = VFSFile(
+            name="active.mkv",
+            inode=pyfuse3.InodeT(302),
+            parent=dir_node,
+            original_filename="active.mkv",
+            file_size=2000,
+            created_at="2020-01-01T00:00:00",
+            updated_at="2020-01-01T00:00:00",
+            entry_type="file",
+        )
+        dir_node.children["deleted.mkv"] = child_deleted
+        dir_node.children["active.mkv"] = child_active
+        mock_vfs._inode_to_node[300] = dir_node
+        mock_vfs._inode_to_node[302] = child_active
+        # Node 301 is omitted from _inode_to_node, so getattr(301) will raise FUSEError(ENOENT)
+
+        emitted_names: list[bytes] = []
+
+        with patch(
+            "pyfuse3.readdir_reply",
+            side_effect=lambda token, name, attrs, offset: (
+                emitted_names.append(name) or True
+            ),
+        ):
+            await mock_vfs.readdir(fh, 0, MagicMock())
+
+        # Assert active.mkv and dot entries were emitted, while deleted.mkv was skipped
+        assert b"active.mkv" in emitted_names
+        assert b"." in emitted_names
+        assert b".." in emitted_names
+        assert b"deleted.mkv" not in emitted_names
+
+    trio.run(_run)
+
+
+def test_readdir_skips_child_unlinked_between_getattr_and_reply(mock_vfs):
+    """readdir must skip a child unlinked after getattr returns without recording lookup_counts."""
+
+    async def _run() -> None:
+        fh = pyfuse3.FileHandleT(305)
+        dir_node = VFSDirectory(
+            name="race_dir",
+            inode=pyfuse3.InodeT(305),
+            parent=mock_vfs._root,
+        )
+        child_raced = VFSFile(
+            name="raced.mkv",
+            inode=pyfuse3.InodeT(306),
+            parent=dir_node,
+            original_filename="raced.mkv",
+            file_size=1000,
+            created_at="2020-01-01T00:00:00",
+            updated_at="2020-01-01T00:00:00",
+            entry_type="file",
+        )
+        child_kept = VFSFile(
+            name="kept.mkv",
+            inode=pyfuse3.InodeT(307),
+            parent=dir_node,
+            original_filename="kept.mkv",
+            file_size=2000,
+            created_at="2020-01-01T00:00:00",
+            updated_at="2020-01-01T00:00:00",
+            entry_type="file",
+        )
+        dir_node.children["raced.mkv"] = child_raced
+        dir_node.children["kept.mkv"] = child_kept
+        mock_vfs._inode_to_node[305] = dir_node
+        mock_vfs._inode_to_node[306] = child_raced
+        mock_vfs._inode_to_node[307] = child_kept
+
+        orig_getattr = mock_vfs.getattr
+
+        async def getattr_with_concurrent_unlink(inode, ctx=None):
+            attrs = await orig_getattr(inode, ctx)
+            if inode == 306:
+                mock_vfs._inode_to_node.pop(306, None)
+            return attrs
+
+        emitted_names: list[bytes] = []
+        with (
+            patch.object(
+                mock_vfs, "getattr", side_effect=getattr_with_concurrent_unlink
+            ),
+            patch(
+                "pyfuse3.readdir_reply",
+                side_effect=lambda token, name, attrs, offset: (
+                    emitted_names.append(name) or True
+                ),
+            ),
+        ):
+            await mock_vfs.readdir(fh, 0, MagicMock())
+
+        assert b"." in emitted_names
+        assert b".." in emitted_names
+        assert b"kept.mkv" in emitted_names
+        assert b"raced.mkv" not in emitted_names
+        assert 306 not in mock_vfs._lookup_counts
+        assert mock_vfs._lookup_counts[307] == 1
+
+    trio.run(_run)
+
+
 def test_stream_timeout_concurrency(mock_vfs):
     """_monitor_stream_timeouts and release() must not race on _active_streams."""
 
@@ -749,6 +872,56 @@ def test_vfs_get_stream_passes_http_pool(mock_vfs):
     trio.run(_run)
 
 
+@pytest.mark.parametrize("workers", [2, 4])
+def test_vfs_reports_worker_count_before_the_first_upstream_response(
+    mock_vfs, monkeypatch, workers
+):
+    from program.services.streaming import telemetry
+    from program.settings import settings_manager
+    from program.settings.models import StreamModel
+
+    with patch.object(telemetry.PlaybackTelemetryCollector, "_instance", None):
+        collector = telemetry.PlaybackTelemetryCollector()
+    monkeypatch.setattr(telemetry, "playback_telemetry_collector", collector)
+    monkeypatch.setattr(
+        settings_manager,
+        "settings",
+        settings_manager.settings.model_copy(
+            update={"stream": StreamModel(parallel_prefetch_workers=workers)}
+        ),
+    )
+    mock_vfs.http_pool = MagicMock()
+    mock_vfs.vfs_db.get_entry_by_original_filename = MagicMock(
+        return_value=types.SimpleNamespace(
+            url="https://cdn.example/file.mkv", provider="realdebrid", bitrate=None
+        )
+    )
+
+    async def _run():
+        async with trio.open_nursery() as nursery:
+            mock_vfs.stream_nursery = nursery
+            stream = await mock_vfs._get_stream(
+                path="/new-stream.mkv",
+                fh=11,
+                file_size=1024,
+                original_filename="new.mkv",
+            )
+            assert stream.parallel_prefetch_workers == workers
+            [metric] = collector.get_snapshot().active_streams
+            assert metric.active_body_responses == 0
+            assert metric.upstream_bytes == 0
+            assert metric.parallel_prefetch_workers == workers
+            collector.record_upstream_statistics(
+                metric.stream_id, {"upstream_bytes": 1024}
+            )
+            assert (
+                collector.get_snapshot().active_streams[0].parallel_prefetch_workers
+                == workers
+            )
+
+    trio.run(_run)
+
+
 def test_vfs_get_stream_rejects_missing_mount_http_pool(mock_vfs):
     """A VFS stream must not fall back to a global DI HTTP client."""
     mock_entry = MagicMock()
@@ -1151,3 +1324,228 @@ def test_full_sync_removed_open_directory_survives_until_release(mock_vfs):
     trio.run(mock_vfs.releasedir, handle)
     assert child.inode not in mock_vfs._inode_to_node
     assert directory.inode not in mock_vfs._inode_to_node
+
+
+def test_apply_fuse_sysctl_tuning_writes_bdi_and_matching_connection(
+    tmp_path, monkeypatch
+):
+    """FIX-1: Post-mount sysfs tuning uses mountinfo (never stats FUSE mount) and tunes only matching conn."""
+    import os
+
+    from program.services.filesystem.vfs.rivenvfs import _apply_fuse_sysctl_tuning
+
+    mount_dir = tmp_path / "mnt"
+    mount_dir.mkdir()
+    bdi_dir = tmp_path / "bdi" / "0_42"
+    bdi_dir.mkdir(parents=True)
+    ra_file = bdi_dir / "read_ahead_kb"
+    ra_file.write_text("128\n")
+
+    class _FakeBdiRoot:
+        def exists(self) -> bool:
+            return True
+
+        def __truediv__(self, name: str):
+            assert name == "0:42"
+            return bdi_dir
+
+    sysfs_root = tmp_path / "fuse_connections"
+    target_conn = sysfs_root / "42"
+    other_conn = sysfs_root / "99"
+    target_conn.mkdir(parents=True)
+    other_conn.mkdir(parents=True)
+    (target_conn / "max_background").write_text("12\n")
+    (target_conn / "congestion_threshold").write_text("9\n")
+    (other_conn / "max_background").write_text("12\n")
+
+    escaped_mount = str(os.path.normpath(os.path.abspath(str(mount_dir)))).replace(
+        " ", "\\040"
+    )
+    mountinfo = tmp_path / "mountinfo"
+    mountinfo.write_text(
+        f"142 35 0:42 / {escaped_mount} rw,relatime shared:1 - fuse.rivenvfs rivenvfs rw\n",
+        encoding="utf-8",
+    )
+
+    real_stat = os.stat
+
+    def _forbid_mount_stat(path, *args, **kwargs):
+        if os.path.normpath(str(path)) == os.path.normpath(str(mount_dir)):
+            raise AssertionError("os.stat(mountpoint) must never be called pre-loop")
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", _forbid_mount_stat)
+
+    _apply_fuse_sysctl_tuning(
+        mount_dir,
+        sysfs_root=sysfs_root,
+        bdi_root=_FakeBdiRoot(),  # type: ignore[arg-type]
+        mountinfo_path=mountinfo,
+    )
+
+    assert ra_file.read_text().strip() == "1024"
+    assert (target_conn / "max_background").read_text().strip() == "64"
+    assert (target_conn / "congestion_threshold").read_text().strip() == "48"
+    assert (other_conn / "max_background").read_text().strip() == "12"
+
+
+def test_apply_fuse_sysctl_tuning_skips_unknown_connection_and_contains_oserror(
+    tmp_path,
+):
+    """FIX-1: Unidentified mounts skip tuning instead of modifying other mounts; OSError never escapes."""
+    from pathlib import Path
+
+    from program.services.filesystem.vfs.rivenvfs import _apply_fuse_sysctl_tuning
+
+    mount_dir = tmp_path / "mnt"
+    mount_dir.mkdir()
+
+    sysfs_root = tmp_path / "fuse_connections"
+    other_conn = sysfs_root / "99"
+    other_conn.mkdir(parents=True)
+    (other_conn / "max_background").write_text("12\n")
+
+    # Case 1: mountinfo lacks entry -> must NOT touch conn 99
+    empty_mountinfo = tmp_path / "mountinfo_empty"
+    empty_mountinfo.write_text("", encoding="utf-8")
+    _apply_fuse_sysctl_tuning(
+        mount_dir,
+        sysfs_root=sysfs_root,
+        bdi_root=tmp_path / "missing_bdi",
+        mountinfo_path=empty_mountinfo,
+    )
+    assert (other_conn / "max_background").read_text().strip() == "12"
+
+    # Case 2: mountinfo resolves conn 42, but conn 42 does not exist -> must NOT touch conn 99
+    mountinfo_42 = tmp_path / "mountinfo_42"
+    mountinfo_42.write_text(
+        f"142 35 0:42 / {mount_dir} rw - fuse.rivenvfs rivenvfs rw\n",
+        encoding="utf-8",
+    )
+    _apply_fuse_sysctl_tuning(
+        mount_dir,
+        sysfs_root=sysfs_root,
+        bdi_root=tmp_path / "missing_bdi",
+        mountinfo_path=mountinfo_42,
+    )
+    assert (other_conn / "max_background").read_text().strip() == "12"
+
+    # Case 3: sysfs probes raise PermissionError -> must return silently without raising
+    class _RestrictedPath:
+        def exists(self) -> bool:
+            raise PermissionError("restricted sysfs")
+
+        def __truediv__(self, _name: str):
+            return self
+
+        def is_dir(self) -> bool:
+            raise PermissionError("restricted sysfs")
+
+    _apply_fuse_sysctl_tuning(
+        mount_dir,
+        sysfs_root=_RestrictedPath(),  # type: ignore[arg-type]
+        bdi_root=_RestrictedPath(),  # type: ignore[arg-type]
+        mountinfo_path=mountinfo_42,
+    )
+    assert isinstance(Path(mountinfo_42), Path)
+
+
+def test_mountpoint_lifecycle_defers_sysctl_until_pyfuse3_main_starts(
+    mock_vfs, monkeypatch
+):
+    """FIX-1: Tuning must only run after pyfuse3.main() starts serving FUSE requests."""
+    import program.services.filesystem.vfs.rivenvfs as vfs_mod
+
+    events: list[str] = []
+    main_started = trio.Event()
+    tuning_done = trio.Event()
+    received_mountpoint: str | None = None
+    trio_token: trio.lowlevel.TrioToken | None = None
+
+    async def fake_main() -> None:
+        events.append("main_start")
+        main_started.set()
+        await trio.sleep_forever()
+
+    def _record_tuning(mountpoint: str) -> None:
+        nonlocal received_mountpoint
+        assert (
+            main_started.is_set()
+        ), "post-mount tuning ran before pyfuse3.main started"
+        received_mountpoint = mountpoint
+        events.append("tuning")
+        tuning_done.set()
+
+    def fake_apply_sysctl(mountpoint: str) -> None:
+        assert trio_token is not None
+        trio.from_thread.run_sync(_record_tuning, mountpoint, trio_token=trio_token)
+
+    monkeypatch.setattr(mock_vfs, "_prepare_mountpoint", lambda _m: None)
+    monkeypatch.setattr(mock_vfs, "_cleanup_mountpoint", lambda _m: None)
+    monkeypatch.setattr(
+        vfs_mod.settings_manager.settings.downloaders, "proxy_url", None
+    )
+    monkeypatch.setattr(vfs_mod.pyfuse3, "init", lambda *a, **kw: events.append("init"))
+    monkeypatch.setattr(vfs_mod.pyfuse3, "main", fake_main)
+    monkeypatch.setattr(vfs_mod, "_apply_fuse_sysctl_tuning", fake_apply_sysctl)
+
+    async def _run() -> None:
+        nonlocal trio_token
+        trio_token = trio.lowlevel.current_trio_token()
+        async with mock_vfs.mountpoint_lifecycle():
+            with trio.fail_after(2.0):
+                await tuning_done.wait()
+
+    trio.run(_run)
+    assert events == ["init", "main_start", "tuning"]
+    assert received_mountpoint == mock_vfs._mountpoint
+
+
+def test_rivenvfs_read_skips_maintenance_spawn_during_failed_trim_cooldown(
+    mock_vfs, tmp_path, monkeypatch
+):
+    """VFS read guard must mirror failed-trim cooldown and allow retry after 30s."""
+    import time
+
+    import pyfuse3
+
+    import program.services.filesystem.vfs.rivenvfs as vfs_mod
+    from program.services.streaming.cache import Cache, CacheConfig
+
+    cache = Cache(
+        cfg=CacheConfig(
+            cache_dir=tmp_path / "cache",
+            max_size_bytes=32 * 1024 * 1024,
+            metrics_enabled=False,
+        )
+    )
+
+    async def failing_trim() -> None:
+        raise OSError("transient trim failure")
+
+    cache.trim = failing_trim  # type: ignore[method-assign]
+    monkeypatch.setitem(vfs_mod.di._services, Cache, cache)  # type: ignore[attr-defined]
+
+    mock_vfs.mounted = True
+    mock_vfs.stream_nursery = MagicMock()
+
+    async def _run() -> None:
+        # First maintenance run fails: _last_log stays 0.0, cooldown is active.
+        await cache.maybe_log_stats()
+        assert cache._last_log == 0.0
+        assert not cache.should_run_maintenance()
+
+        # Subsequent mounted VFS read must NOT spawn a maintenance task during cooldown.
+        with pytest.raises(pyfuse3.FUSEError):
+            await mock_vfs.read(pyfuse3.FileHandleT(999), 0, 128)
+        mock_vfs.stream_nursery.start_soon.assert_not_called()
+
+        # After 30s cooldown expires, maintenance is eligible and scheduled again.
+        cache._last_maintenance_attempt = time.time() - 31.0
+        with pytest.raises(pyfuse3.FUSEError):
+            await mock_vfs.read(pyfuse3.FileHandleT(999), 0, 128)
+        mock_vfs.stream_nursery.start_soon.assert_called_once_with(
+            cache.maybe_log_stats
+        )
+
+    trio.run(_run)

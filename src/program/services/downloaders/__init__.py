@@ -1,4 +1,5 @@
 import re
+from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime, timedelta
 
 from loguru import logger
@@ -515,11 +516,34 @@ class Downloader(Runner[None, DownloaderBase]):
 
         return None
 
+    @staticmethod
+    def _lookup_file_overrides(
+        file_overrides: (
+            Mapping[tuple[int | None, str], Sequence[tuple[int, int]]] | None
+        ),
+        file: DebridFile,
+    ) -> Sequence[tuple[int, int]] | None:
+        if not file_overrides or not file.filename:
+            return None
+        exact = file_overrides.get((file.file_id, file.filename)) or file_overrides.get(
+            (None, file.filename)
+        )
+        if exact is not None:
+            return exact
+        if file.file_id is None:
+            for (_fid, fname), targets in file_overrides.items():
+                if fname == file.filename:
+                    return targets
+        return None
+
     def update_item_attributes(
         self,
         item: MediaItem,
         download_result: DownloadedTorrent,
         service: DownloaderBase | None = None,
+        file_overrides: (
+            Mapping[tuple[int | None, str], Sequence[tuple[int, int]]] | None
+        ) = None,
     ) -> bool:
         """Update the item attributes with the downloaded files and active stream."""
 
@@ -576,9 +600,20 @@ class Downloader(Runner[None, DownloaderBase]):
                 has_unknown_identity = any(
                     matches is None for matches in identity_results
                 )
-                identity_mismatch = bool(
-                    movie_files and not movie_candidates and not has_unknown_identity
-                )
+                if not movie_files and parsed_files:
+                    non_movie_identities = [
+                        self._file_matches_item_identity(item, data)
+                        for _, data in parsed_files
+                    ]
+                    identity_mismatch = any(
+                        matches is False for matches in non_movie_identities
+                    ) and not any(matches is True for matches in non_movie_identities)
+                else:
+                    identity_mismatch = bool(
+                        movie_files
+                        and not movie_candidates
+                        and not has_unknown_identity
+                    )
                 item_year = getattr(item, "year", None)
 
                 if item_year and movie_candidates:
@@ -619,35 +654,56 @@ class Downloader(Runner[None, DownloaderBase]):
                 parsed_files = [
                     (file, data)
                     for file, data in parsed_files
-                    if data.episodes
-                    and not (0 in data.episodes and len(data.episodes) == 1)
-                    and not (data.seasons and data.seasons[0] == 0)
+                    if self._lookup_file_overrides(file_overrides, file)
+                    or (
+                        data.episodes
+                        and not (0 in data.episodes and len(data.episodes) == 1)
+                        and not (data.seasons and data.seasons[0] == 0)
+                    )
                 ]
+
+            # Resolve parent torrent pack identity once as fallback for titleless pack files (e.g. S01E01.mkv)
+            pack_identity_match: bool | None = None
+            if (
+                isinstance(item, (Show, Season, Episode))
+                and download_result.info
+                and download_result.info.name
+            ):
+                try:
+                    pack_identity_match = self._file_matches_item_identity(
+                        item, parse_filename(download_result.info.name)
+                    )
+                except Exception:
+                    pack_identity_match = None
 
             # Track episodes we've already processed to avoid duplicates
             processed_episode_ids = set[str]()
 
             for file, file_data in parsed_files:
-                if isinstance(item, (Show, Season, Episode)) and (
-                    not file_data.episodes
-                    or 0 in file_data.episodes
-                    and len(file_data.episodes) == 1
-                    or file_data.seasons
-                    and file_data.seasons[0] == 0
-                ):
-                    continue
+                manual_targets = self._lookup_file_overrides(file_overrides, file)
+                if isinstance(item, (Show, Season, Episode)) and not manual_targets:
+                    if (
+                        not file_data.episodes
+                        or 0 in file_data.episodes
+                        and len(file_data.episodes) == 1
+                        or file_data.seasons
+                        and file_data.seasons[0] == 0
+                    ):
+                        continue
 
-                if not isinstance(item, Movie) and not self._file_matches_item_identity(
-                    item, file_data
-                ):
-                    identity_mismatch = True
-                    logger.debug(
-                        "Skipping debrid file that does not match media identity: "
-                        f"item={item.log_string!r} year={getattr(item, 'year', None)!r} "
-                        f"file={file.filename!r} parsed_title={file_data.parsed_title!r} "
-                        f"parsed_year={file_data.year!r}"
-                    )
-                    continue
+                if not isinstance(item, Movie) and not manual_targets:
+                    file_match = self._file_matches_item_identity(item, file_data)
+                    if file_match is False or (
+                        file_match is None and pack_identity_match is False
+                    ):
+                        identity_mismatch = True
+                        logger.debug(
+                            "Skipping debrid file that does not match media identity: "
+                            f"item={item.log_string!r} year={getattr(item, 'year', None)!r} "
+                            f"file={file.filename!r} parsed_title={file_data.parsed_title!r} "
+                            f"parsed_year={file_data.year!r}"
+                        )
+                        continue
 
                 if self.match_file_to_item(
                     item,
@@ -658,6 +714,7 @@ class Downloader(Runner[None, DownloaderBase]):
                     episode_cap,
                     processed_episode_ids,
                     service,
+                    manual_targets=manual_targets,
                 ):
                     found = True
 
@@ -677,18 +734,21 @@ class Downloader(Runner[None, DownloaderBase]):
         item: MediaItem, file_data: ParsedData
     ) -> bool | None:
         """Return title identity match, mismatch, or unknown when title metadata is absent."""
-        if file_data.type != "movie" or isinstance(item, (Show, Season, Episode)):
-            return True
-
         parsed_title = getattr(file_data, "parsed_title", None)
         expected_title = getattr(item, "top_title", None) or getattr(item, "title", "")
         if not parsed_title or not expected_title:
             return None
 
-        from program.utils.title_normalizer import normalize_title
+        from program.utils.title_normalizer import (
+            generate_title_alias_variants,
+            normalize_title,
+        )
 
-        parsed_normalized = normalize_title(parsed_title)
+        parsed_normalized = normalize_title(parsed_title, lower=True)
+        parsed_identity = re.sub(r"^(?:the|a|an)\s+", "", parsed_normalized)
+
         expected_names = [expected_title]
+        expected_names.extend(generate_title_alias_variants(expected_title))
         try:
             expected_names.extend(
                 name
@@ -698,12 +758,64 @@ class Downloader(Runner[None, DownloaderBase]):
         except (AttributeError, TypeError):
             pass
 
-        expected_normalized = {normalize_title(name) for name in expected_names if name}
-        parsed_identity = re.sub(r"^(?:the|a|an)\s+", "", parsed_normalized)
-        expected_identities = {
-            re.sub(r"^(?:the|a|an)\s+", "", title) for title in expected_normalized
+        expected_normalized = {
+            normalize_title(name, lower=True) for name in expected_names if name
         }
-        return parsed_identity in expected_identities
+        expected_identities = {
+            re.sub(r"^(?:the|a|an)\s+", "", title)
+            for title in expected_normalized
+            if title
+        }
+        if not parsed_identity or not expected_identities:
+            return None
+
+        if parsed_identity in expected_identities:
+            return True
+
+        # Treat generic container extensions and bare pack/episode markers (e.g.
+        # "mkv", "S01E01", "1x01", "Season 01/01") as unknown title metadata for
+        # TV items so multi-file season packs can fall back to the parent torrent
+        # name. Leave Movie items (including sample-only torrents) and numeric
+        # standalone titles ("1917", "1883", "24") strict so mismatches trigger.
+        is_tv_item = isinstance(item, (Show, Season, Episode))
+        has_tv_numbers = bool(
+            getattr(file_data, "episodes", None) or getattr(file_data, "seasons", None)
+        )
+        if is_tv_item and (
+            parsed_normalized
+            in {"mkv", "mp4", "avi", "mov", "wmv", "ts", "m2ts", "sample"}
+            or re.fullmatch(
+                r"(?:season|series|specials|ep|episode)\s*\d+(?:\s+\d+)*",
+                parsed_normalized,
+            )
+            or re.fullmatch(
+                r"(?:s\d+(?:\s*e\d+|\s+\d+)*|(?:e\d+\s*)+|\d+x\d+(?:x\d+)*)",
+                parsed_normalized,
+            )
+            or (
+                not has_tv_numbers
+                and re.fullmatch(r"\d+(?:\s+\d+)*", parsed_normalized) is not None
+            )
+        ):
+            return None
+
+        is_anime_show = bool(
+            getattr(item, "is_anime", False)
+            or getattr(getattr(item, "top_parent", None), "is_anime", False)
+        )
+        if (
+            is_tv_item
+            and is_anime_show
+            and any(
+                len(eid.split()) >= 2
+                and len(eid) >= 8
+                and parsed_identity.startswith(f"{eid} ")
+                for eid in expected_identities
+            )
+        ):
+            return True
+
+        return False
 
     def match_file_to_item(
         self,
@@ -715,6 +827,7 @@ class Downloader(Runner[None, DownloaderBase]):
         episode_cap: int | None = None,
         processed_episode_ids: set[str] | None = None,
         service: DownloaderBase | None = None,
+        manual_targets: Sequence[tuple[int, int]] | None = None,
     ) -> bool:
         """
         Determine whether a parsed file corresponds to the given media item (movie, show, season, or episode) and update the item's attributes when matches are found.
@@ -760,87 +873,136 @@ class Downloader(Runner[None, DownloaderBase]):
         if isinstance(item, (Show, Season, Episode)):
             season_number = file_data.seasons[0] if file_data.seasons else None
 
-            # Direct episode match fallback if file_data has no episodes parsed
-            if isinstance(item, Episode) and not file_data.episodes:
-                logger.debug(
-                    f"match_file_to_item: direct episode match for {item.log_string} -> updating attributes"
-                )
-                self._update_attributes(
-                    item,
-                    file,
-                    download_result,
-                    service,
-                    file_data,
-                )
-                return True
-
-            for file_episode in file_data.episodes:
-                if episode_cap and file_episode > episode_cap:
-                    logger.debug(
-                        f"Invalid episode number {file_episode} for {show.log_string if show else 'show?'} Skipping '{file.filename}'"
+            if manual_targets and show is not None:
+                resolved_manual: list[Episode] = []
+                for target_season, target_ep in manual_targets:
+                    matched_ep = next(
+                        (
+                            ep
+                            for season in show.seasons
+                            if season.number == target_season
+                            for ep in season.episodes
+                            if ep.number == target_ep
+                        ),
+                        None,
                     )
-
-                    continue
-
-                assert show
-
-                episode = show.get_absolute_episode(file_episode, season_number)
-
-                if episode is None:
-                    logger.debug(
-                        f"Episode {file_episode} from file does not match any episode in {show.log_string if show else 'show?'}"
-                    )
-
-                    continue
-
-                # Episode work must never accept a sibling, including the
-                # already-linked no-op path below, or mutate sibling metadata.
-                if isinstance(item, Episode) and episode.id != item.id:
-                    continue
-
-                if episode.filesystem_entry:
-                    # Already linked — treat as matched (noop). Returning False
-                    # here used to raise NoMatchingFilesException and blacklist
-                    # otherwise-good streams (e.g. pack download when one episode
-                    # was already completed).
-                    logger.debug(
-                        f"Episode {episode.log_string} already has filesystem_entry; treating as matched"
-                    )
-                    found = True
-                    continue
-
-                if episode.state not in [
-                    States.Completed,
-                    States.Symlinked,
-                    States.Downloaded,
-                ]:
-                    # Skip if we've already processed this episode in this container
-                    if (
-                        processed_episode_ids is not None
-                        and str(episode.id) in processed_episode_ids
-                    ):
+                    if matched_ep is not None:
+                        resolved_manual.append(matched_ep)
+                for episode in resolved_manual:
+                    if isinstance(item, Episode) and episode.id != item.id:
                         continue
-
+                    if episode.filesystem_entry:
+                        found = True
+                        continue
+                    if episode.state not in [
+                        States.Completed,
+                        States.Symlinked,
+                        States.Downloaded,
+                    ]:
+                        ep_key = str(episode.id or id(episode))
+                        if (
+                            processed_episode_ids is not None
+                            and ep_key in processed_episode_ids
+                        ):
+                            continue
+                        self._update_attributes(
+                            episode,
+                            file,
+                            download_result,
+                            service,
+                            file_data,
+                        )
+                        if processed_episode_ids is not None:
+                            processed_episode_ids.add(ep_key)
+                        found = True
+            else:
+                # Direct episode match fallback if file_data has no episodes parsed
+                if isinstance(item, Episode) and not file_data.episodes:
                     logger.debug(
-                        f"match_file_to_item: updating episode {episode.id} from file '{file.filename}'"
+                        f"match_file_to_item: direct episode match for {item.log_string} -> updating attributes"
                     )
-
                     self._update_attributes(
-                        episode,
+                        item,
                         file,
                         download_result,
                         service,
                         file_data,
                     )
+                    return True
 
-                    if processed_episode_ids is not None:
-                        processed_episode_ids.add(str(episode.id))
+                for file_episode in file_data.episodes:
+                    if episode_cap and file_episode > episode_cap:
+                        logger.debug(
+                            f"Invalid episode number {file_episode} for {show.log_string if show else 'show?'} Skipping '{file.filename}'"
+                        )
 
-                    logger.debug(
-                        f"Matched episode {episode.log_string} to file {file.filename}"
+                        continue
+
+                    assert show
+
+                    episode = show.get_absolute_episode(
+                        file_episode,
+                        season_number,
+                        allow_absolute_fallback=bool(
+                            show.is_anime and season_number == 1
+                        ),
                     )
 
-                    found = True
+                    if episode is None:
+                        logger.debug(
+                            f"Episode {file_episode} from file does not match any episode in {show.log_string if show else 'show?'}"
+                        )
+
+                        continue
+
+                    # Episode work must never accept a sibling, including the
+                    # already-linked no-op path below, or mutate sibling metadata.
+                    if isinstance(item, Episode) and episode.id != item.id:
+                        continue
+
+                    if episode.filesystem_entry:
+                        # Already linked — treat as matched (noop). Returning False
+                        # here used to raise NoMatchingFilesException and blacklist
+                        # otherwise-good streams (e.g. pack download when one episode
+                        # was already completed).
+                        logger.debug(
+                            f"Episode {episode.log_string} already has filesystem_entry; treating as matched"
+                        )
+                        found = True
+                        continue
+
+                    if episode.state not in [
+                        States.Completed,
+                        States.Symlinked,
+                        States.Downloaded,
+                    ]:
+                        # Skip if we've already processed this episode in this container
+                        if (
+                            processed_episode_ids is not None
+                            and str(episode.id) in processed_episode_ids
+                        ):
+                            continue
+
+                        logger.debug(
+                            f"match_file_to_item: updating episode {episode.id} from file '{file.filename}'"
+                        )
+
+                        self._update_attributes(
+                            episode,
+                            file,
+                            download_result,
+                            service,
+                            file_data,
+                        )
+
+                        if processed_episode_ids is not None:
+                            processed_episode_ids.add(str(episode.id))
+
+                        logger.debug(
+                            f"Matched episode {episode.log_string} to file {file.filename}"
+                        )
+
+                        found = True
 
         if found and isinstance(item, (Show, Season)):
             existing_ext = (
@@ -1047,6 +1209,10 @@ class Downloader(Runner[None, DownloaderBase]):
         stream: Stream,
         service: DownloaderBase,
         file_ids: list[int] | None = None,
+        selected_filenames: Collection[str] | None = None,
+        file_overrides: (
+            Mapping[tuple[int | None, str], Sequence[tuple[int, int]]] | None
+        ) = None,
     ) -> bool:
         """
         Manually start a download for a specific stream.
@@ -1074,9 +1240,18 @@ class Downloader(Runner[None, DownloaderBase]):
             )
             return False
 
-        if container and file_ids and container.files:
-            # Filter the container.files list to only include selected files
-            container.files = [f for f in container.files if f.file_id in file_ids]
+        has_explicit_ids = file_ids is not None and len(file_ids) > 0
+        has_explicit_names = bool(selected_filenames)
+        if container and container.files and (has_explicit_ids or has_explicit_names):
+            allowed_ids = set(file_ids or [])
+            allowed_names = set(selected_filenames or ())
+            # Preserve ID 0 (int) and filter ID-less providers (e.g. AllDebrid) by filename
+            container.files = [
+                f
+                for f in container.files
+                if (f.file_id is not None and f.file_id in allowed_ids)
+                or (f.file_id is None and f.filename in allowed_names)
+            ]
 
         logger.info(
             f"START_MANUAL_DOWNLOAD: Validated stream {stream.infohash} on {service.key}"
@@ -1099,7 +1274,12 @@ class Downloader(Runner[None, DownloaderBase]):
 
         # 4. Update item attributes (same as standard flow)
         try:
-            matched = self.update_item_attributes(item, result, service)
+            matched = self.update_item_attributes(
+                item,
+                result,
+                service,
+                file_overrides=file_overrides,
+            )
         except NoMatchingFilesException as e:
             logger.warning(
                 f"START_MANUAL_DOWNLOAD: selected files do not match "

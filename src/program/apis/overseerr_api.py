@@ -1,6 +1,7 @@
 """Overseerr API client"""
 
-from typing import TYPE_CHECKING, Literal
+import math
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from loguru import logger
 from requests.exceptions import ConnectionError, RetryError
@@ -76,7 +77,7 @@ class OverseerrAPI:
     ) -> list["MediaItem"]:
         """Get media requests from `Overseerr`"""
 
-        from program.media.item import MediaItem
+        from program.media.item import MediaItem, Movie, Show
 
         url = f"api/v1/request?take={take}&sort=added"
 
@@ -93,7 +94,15 @@ class OverseerrAPI:
 
             from schemas.overseerr import UserUserIdRequestsGet200Response
 
-            response_data = UserUserIdRequestsGet200Response.from_dict(response.json())
+            raw_payload: object = response.json()
+            raw_payload_dict: dict[str, Any] = (
+                cast(dict[str, Any], raw_payload)
+                if isinstance(raw_payload, dict)
+                else {}
+            )
+            response_data = UserUserIdRequestsGet200Response.from_dict(
+                raw_payload_dict or None
+            )
 
             assert response_data
 
@@ -107,43 +116,83 @@ class OverseerrAPI:
 
             return []
 
+        raw_results_obj = raw_payload_dict.get("results")
+        raw_results: list[object] = (
+            cast(list[object], raw_results_obj)
+            if isinstance(raw_results_obj, list)
+            else []
+        )
+        paired_items: list[tuple[Any, dict[str, Any]]] = [
+            (
+                item,
+                (
+                    cast(dict[str, Any], raw_results[idx])
+                    if idx < len(raw_results) and isinstance(raw_results[idx], dict)
+                    else {}
+                ),
+            )
+            for idx, item in enumerate(response_data.results)
+        ]
+
         # Lets look at approved items only that are only in the pending state
-        pending_items = response_data.results
+        pending_pairs: list[tuple[Any, dict[str, Any]]] = paired_items
 
         if filter_pending_items and filter == "approved":
-            pending_items = [
-                item
-                for item in response_data.results
+            pending_pairs = [
+                (item, raw_item)
+                for item, raw_item in paired_items
                 if item.status == 2 and item.media and item.media.status == 3
             ]
 
         media_items: list[MediaItem] = []
 
-        for item in pending_items:
-            tmdb_id = item.media and item.media.tmdb_id
-            tvdb_id = item.media and item.media.tvdb_id
+        def _coerce_id_str(value: Any) -> str | None:
+            if value is None or isinstance(value, bool):
+                return None
+            if isinstance(value, int):
+                return str(value) if value > 0 else None
+            if isinstance(value, float):
+                if math.isfinite(value) and value > 0 and value.is_integer():
+                    return str(int(value))
+                return None
+            if isinstance(value, str):
+                text = value.strip()
+                if text.isdigit() and int(text) > 0:
+                    return str(int(text))
+            return None
 
-            if tvdb_id is not None:
-                media_items.append(
-                    MediaItem(
-                        {
-                            "tvdb_id": tvdb_id,
-                            "requested_by": service_key,
-                        }
-                    )
-                )
+        def _extract_request_type(raw_entry: dict[str, Any]) -> str | None:
+            req_type = raw_entry.get("type")
+            if isinstance(req_type, str):
+                return req_type
+            raw_media_obj = raw_entry.get("media")
+            if isinstance(raw_media_obj, dict):
+                media_dict = cast(dict[str, Any], raw_media_obj)
+                media_type = media_dict.get("mediaType")
+                if isinstance(media_type, str):
+                    return media_type
+            return None
 
-                continue
+        for item, raw_item in pending_pairs:
+            raw_tmdb_id = item.media and item.media.tmdb_id
+            raw_tvdb_id = item.media and item.media.tvdb_id
+            tmdb_id = _coerce_id_str(raw_tmdb_id)
+            tvdb_id = _coerce_id_str(raw_tvdb_id)
+            request_type = _extract_request_type(raw_item)
 
-            if tmdb_id is not None:
-                media_items.append(
-                    MediaItem(
-                        {
-                            "tmdb_id": tmdb_id,
-                            "requested_by": service_key,
-                        }
-                    )
-                )
+            if tvdb_id is not None or tmdb_id is not None:
+                payload: dict[str, str] = {"requested_by": service_key}
+                if tvdb_id is not None:
+                    payload["tvdb_id"] = tvdb_id
+                if tmdb_id is not None:
+                    payload["tmdb_id"] = tmdb_id
+
+                if request_type == "tv" or tvdb_id is not None:
+                    media_items.append(Show(payload))
+                elif request_type == "movie":
+                    media_items.append(Movie(payload))
+                else:
+                    media_items.append(MediaItem(payload))
 
                 continue
 

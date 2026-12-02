@@ -46,6 +46,17 @@ class TMDBApi:
 
         return FindById200Response.from_dict(response.json())
 
+    def get_tv_external_ids(self, tv_id: str):
+        """Get external IDs (IMDb, TVDB) for a TMDB TV series."""
+
+        response = self.session.get(f"tv/{tv_id}/external_ids")
+        if not response.ok:
+            return None
+
+        from schemas.tmdb import TvSeriesExternalIds200Response
+
+        return TvSeriesExternalIds200Response.from_dict(response.json())
+
     def get_movie_details_with_external_ids_and_release_dates(self, movie_id: str):
         """Get movie details with external IDs and release dates appended"""
 
