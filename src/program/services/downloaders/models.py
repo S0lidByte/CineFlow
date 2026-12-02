@@ -26,8 +26,67 @@ ALLOWED_VIDEO_EXTENSIONS = [
 ]
 
 ANIME_SPECIALS_PATTERN = regex.compile(
-    r"\b(OVA|NCED|NCOP|NC|OVA|ED(\d?v?\d?)|OPv?(\d+)?|SP\d+)\b", regex.IGNORECASE
+    r"\b(OVA\d*|OAD\d*|NCED(?:v?\d+(?:v\d+)?)?|NCOP(?:v?\d+(?:v\d+)?)?|ED\d+(?:v\d+)?|OP(?:v?\d+)(?:v\d+)?|SP\d+)\b",
+    regex.IGNORECASE,
 )
+ANIME_DELIMITED_SPECIAL_PATTERN = regex.compile(
+    r"(?:^|[\s._/\-\[\(])(OP|ED|SP)(?:v\d+)?(?:$|[\s._/\-\]\)])"
+)
+MOVIE_SPECIAL_EXTRA_PATTERN = regex.compile(
+    r"\b(NCED(?:v?\d+(?:v\d+)?)?|NCOP(?:v?\d+(?:v\d+)?)?)\b",
+    regex.IGNORECASE,
+)
+ANIME_EXACT_SPECIAL_FOLDER_PATTERN = regex.compile(
+    r"^(?:OVA\d*|OAD\d*|NCED(?:v?\d+(?:v\d+)?)?|NCOP(?:v?\d+(?:v\d+)?)?|ED\d+(?:v\d+)?|OP(?:v?\d+)(?:v\d+)?|SP\d+)$",
+    regex.IGNORECASE,
+)
+ANIME_EXACT_UPPER_SPECIAL_FOLDER_PATTERN = regex.compile(r"^(?:OP|ED|SP)(?:v\d+)?$")
+MOVIE_EXACT_SPECIAL_FOLDER_PATTERN = regex.compile(
+    r"^(?:NCED(?:v?\d+(?:v\d+)?)?|NCOP(?:v?\d+(?:v\d+)?)?)$",
+    regex.IGNORECASE,
+)
+
+
+def _is_anime_special_file(
+    *,
+    filename: str,
+    path: str | None,
+    filetype: ProcessedItemType,
+) -> bool:
+    """Return True only when filename or nested subfolder indicates an anime special/extra."""
+    target_name = filename or ""
+    segments = [seg for seg in (path or "").replace("\\", "/").split("/") if seg]
+    # Inspect nested subfolders inside a torrent/pack, and strict 2-segment special folders
+    # (e.g. "OP/01.mkv", "/NCED/01.mkv") without matching root library/title folders.
+    nested_subdirs = "/".join(segments[1:-1]) if len(segments) >= 3 else ""
+    two_seg_folder = segments[0].strip() if len(segments) == 2 else ""
+
+    if filetype == "movie":
+        return bool(
+            MOVIE_SPECIAL_EXTRA_PATTERN.search(target_name)
+            or (nested_subdirs and MOVIE_SPECIAL_EXTRA_PATTERN.search(nested_subdirs))
+            or (
+                two_seg_folder
+                and MOVIE_EXACT_SPECIAL_FOLDER_PATTERN.fullmatch(two_seg_folder)
+            )
+        )
+
+    if two_seg_folder and (
+        ANIME_EXACT_SPECIAL_FOLDER_PATTERN.fullmatch(two_seg_folder)
+        or ANIME_EXACT_UPPER_SPECIAL_FOLDER_PATTERN.fullmatch(two_seg_folder)
+    ):
+        return True
+
+    for candidate in (target_name, nested_subdirs):
+        if not candidate:
+            continue
+        if ANIME_SPECIALS_PATTERN.search(
+            candidate
+        ) or ANIME_DELIMITED_SPECIAL_PATTERN.search(candidate):
+            return True
+
+    return False
+
 
 VALID_VIDEO_EXTENSIONS = (
     [
@@ -111,8 +170,10 @@ class DebridFile(BaseModel):
         if not any(filename_lower.endswith(ext) for ext in VALID_VIDEO_EXTENSIONS):
             raise InvalidDebridFileException(f"Skipping non-video file: '{filename}'")
 
-        if path and ANIME_SPECIALS_PATTERN.search(path):
-            raise InvalidDebridFileException(f"Skipping anime special: '{path}'")
+        if _is_anime_special_file(filename=filename, path=path, filetype=filetype):
+            raise InvalidDebridFileException(
+                f"Skipping anime special: '{path or filename}'"
+            )
 
         if limit_filesize:
             filesize_mb = filesize_bytes / 1_000_000
