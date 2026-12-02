@@ -40,9 +40,22 @@ def test_movies_and_shows_named_ed_op_nc_not_rejected_as_anime_specials():
         ),
         ("/Shows/Ed/Ed.S01E01.1080p.mkv", "Ed.S01E01.1080p.mkv", "show"),
         ("/Ed/Ed.S01E01.1080p.mkv", "Ed.S01E01.1080p.mkv", "show"),
+        ("/Shows/SP/S01E01.mkv", "S01E01.mkv", "show"),
+        ("/Show/SP - S01E01.mkv", "SP - S01E01.mkv", "show"),
+        ("/Show/NC-17.mkv", "NC-17.mkv", "show"),
         ("/Movies/Ed (1996)/Ed.1996.mkv", "Ed.1996.mkv", "movie"),
         (
             "[Group] Show (01-12 + OP & ED)/01.mkv",
+            "01.mkv",
+            "show",
+        ),
+        (
+            "/Shows/[Group] Show (01-12 + OP & ED)/01.mkv",
+            "01.mkv",
+            "show",
+        ),
+        (
+            "/Shows/[Group] Show (01-24 + NCOP & NCED)/01.mkv",
             "01.mkv",
             "show",
         ),
@@ -65,7 +78,7 @@ def test_movies_and_shows_named_ed_op_nc_not_rejected_as_anime_specials():
 
 
 def test_real_anime_specials_still_rejected():
-    """C6: Genuine anime OP/ED/NCOP/NCED/SP/OVA extras continue to be filtered safely."""
+    """C6: Genuine anime OP/ED/NCOP/NCED/NC/SP/OVA extras continue to be filtered safely."""
     rejected_cases = [
         ("/Movies/Ed (1996)/Extras/NCED01.mkv", "NCED01.mkv", "movie"),
         ("NCED/01.mkv", "01.mkv", "movie"),
@@ -75,12 +88,26 @@ def test_real_anime_specials_still_rejected():
         ("/Show/OP/Show - OP01 [1080p].mkv", "Show - OP01 [1080p].mkv", "show"),
         ("/Show/ED/Show - ED1v2 [1080p].mkv", "Show - ED1v2 [1080p].mkv", "show"),
         ("/Show/SP01.mkv", "SP01.mkv", "show"),
+        ("/Show/sp01.mkv", "sp01.mkv", "show"),
         ("/Show/OVA01.mkv", "OVA01.mkv", "show"),
         ("/Show/[Sub] Show - OP [1080p].mkv", "[Sub] Show - OP [1080p].mkv", "show"),
         ("/Show/[Sub] Show - ED [1080p].mkv", "[Sub] Show - ED [1080p].mkv", "show"),
+        ("/Show/ed.mkv", "ed.mkv", "show"),
+        ("/Show/op.mkv", "op.mkv", "show"),
+        ("/Show/sp.mkv", "sp.mkv", "show"),
+        ("/Show/opv2.mkv", "opv2.mkv", "show"),
+        ("/Show/Show - ed [1080p].mkv", "Show - ed [1080p].mkv", "show"),
+        ("/Show/NC.mkv", "NC.mkv", "show"),
+        ("/Show/nc.mkv", "nc.mkv", "show"),
+        ("NC/01.mkv", "01.mkv", "show"),
+        ("/Show/NC/01.mkv", "01.mkv", "show"),
         ("/Show/NCED/01.mkv", "01.mkv", "show"),
+        ("/Show/Creditless OP & ED/01.mkv", "01.mkv", "show"),
         ("/Show/ED/01.mkv", "01.mkv", "show"),
         ("/TorrentFolder/SP/01.mkv", "01.mkv", "show"),
+        ("op/01.mkv", "01.mkv", "show"),
+        ("ed/01.mkv", "01.mkv", "show"),
+        ("sp/01.mkv", "01.mkv", "show"),
         ("OP/01.mkv", "01.mkv", "show"),
         ("/OP/01.mkv", "01.mkv", "show"),
         ("ED/01.mkv", "01.mkv", "show"),

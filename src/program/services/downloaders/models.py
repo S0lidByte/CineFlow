@@ -25,26 +25,83 @@ ALLOWED_VIDEO_EXTENSIONS = [
     "ts",
 ]
 
+_REGULAR_EPISODE_MARKER_PATTERN = regex.compile(
+    r"\b(?:S0*[1-9]\d*E\d{1,3}|[1-9]\d*x\d{1,3})\b",
+    regex.IGNORECASE,
+)
+
 ANIME_SPECIALS_PATTERN = regex.compile(
     r"\b(OVA\d*|OAD\d*|NCED(?:v?\d+(?:v\d+)?)?|NCOP(?:v?\d+(?:v\d+)?)?|ED\d+(?:v\d+)?|OP(?:v?\d+)(?:v\d+)?|SP\d+)\b",
     regex.IGNORECASE,
 )
-ANIME_DELIMITED_SPECIAL_PATTERN = regex.compile(
-    r"(?:^|[\s._/\-\[\(])(OP|ED|SP)(?:v\d+)?(?:$|[\s._/\-\]\)])"
+# Bare uppercase OP/ED/NC tokens with delimiters (excluding e.g. NC-17)
+ANIME_BARE_DELIMITED_SPECIAL_PATTERN = regex.compile(
+    r"(?:^|[\s._/\-\[\(])(?:OP|ED|NC)(?:v\d+)?(?!(?:-\d))(?:$|[\s._/\-\]\)])"
+)
+# Bare lowercase/any-case OP/ED/SP/NC when standalone stem (ed.mkv, opv2.mkv, nc.mkv, sp.mkv)
+# or trailing extra suffix before tags/extension (Show - ed [1080p].mkv, Show - sp.mkv).
+ANIME_BARE_STEM_OR_TRAILING_SPECIAL_PATTERN = regex.compile(
+    r"(?:^(?:OP|ED|SP|NC)(?:[._-]?v\d+)?$|(?:\s[-–]\s*|\[\s*|\.)(?:OP|ED|SP|NC)(?:[._-]?v\d+)?(?!(?:-\d))(?=\s*(?:\[|\(|$)))",
+    regex.IGNORECASE,
 )
 MOVIE_SPECIAL_EXTRA_PATTERN = regex.compile(
     r"\b(NCED(?:v?\d+(?:v\d+)?)?|NCOP(?:v?\d+(?:v\d+)?)?)\b",
     regex.IGNORECASE,
 )
-ANIME_EXACT_SPECIAL_FOLDER_PATTERN = regex.compile(
-    r"^(?:OVA\d*|OAD\d*|NCED(?:v?\d+(?:v\d+)?)?|NCOP(?:v?\d+(?:v\d+)?)?|ED\d+(?:v\d+)?|OP(?:v?\d+)(?:v\d+)?|SP\d+)$",
+_MOVIE_SPECIAL_FOLDER_TOKEN_PATTERN = regex.compile(
+    r"^(?:NCED(?:s|v?\d+(?:v\d+)?)?|NCOP(?:s|v?\d+(?:v\d+)?)?)$",
     regex.IGNORECASE,
 )
-ANIME_EXACT_UPPER_SPECIAL_FOLDER_PATTERN = regex.compile(r"^(?:OP|ED|SP)(?:v\d+)?$")
-MOVIE_EXACT_SPECIAL_FOLDER_PATTERN = regex.compile(
-    r"^(?:NCED(?:v?\d+(?:v\d+)?)?|NCOP(?:v?\d+(?:v\d+)?)?)$",
+_ANIME_SPECIAL_FOLDER_TOKEN_PATTERN = regex.compile(
+    r"^(?:OVAs?\d*|OADs?\d*|ED\d+(?:v\d+)?|OP(?:v?\d+)(?:v\d+)?|SP\d+)$",
     regex.IGNORECASE,
 )
+_ANIME_BARE_FOLDER_TOKEN_PATTERN = regex.compile(
+    r"^(?:OPs?|EDs?|SPs?|NCs?)(?:v\d+)?$",
+    regex.IGNORECASE,
+)
+_SPECIAL_FOLDER_MODIFIER_WORDS = frozenset(
+    {"bonus", "extra", "extras", "special", "specials", "creditless", "clean"}
+)
+
+
+def _is_special_folder(
+    segment: str,
+    *,
+    allow_bare_ambiguous: bool,
+    movie_only: bool,
+) -> bool:
+    """Return True when a single directory segment is a dedicated special/extra label."""
+    raw_tokens = [t for t in regex.split(r"[\s&+,_:;\-/]+", segment.strip()) if t]
+    if not raw_tokens:
+        return False
+
+    has_unambiguous = False
+    has_bare_special = False
+
+    for raw_token in raw_tokens:
+        token = raw_token.strip("()[]")
+        if not token:
+            continue
+        lower = token.lower()
+        if lower in _SPECIAL_FOLDER_MODIFIER_WORDS or (
+            token.isdigit() and (has_unambiguous or has_bare_special)
+        ):
+            continue
+        if _MOVIE_SPECIAL_FOLDER_TOKEN_PATTERN.fullmatch(token):
+            has_unambiguous = True
+            continue
+        if movie_only:
+            return False
+        if _ANIME_SPECIAL_FOLDER_TOKEN_PATTERN.fullmatch(token):
+            has_unambiguous = True
+            continue
+        if allow_bare_ambiguous and _ANIME_BARE_FOLDER_TOKEN_PATTERN.fullmatch(token):
+            has_bare_special = True
+            continue
+        return False
+
+    return has_unambiguous or (allow_bare_ambiguous and has_bare_special)
 
 
 def _is_anime_special_file(
@@ -53,39 +110,42 @@ def _is_anime_special_file(
     path: str | None,
     filetype: ProcessedItemType,
 ) -> bool:
-    """Return True only when filename or nested subfolder indicates an anime special/extra."""
+    """Return True only when filename or a dedicated special subfolder indicates an anime special/extra."""
     target_name = filename or ""
+    stem = target_name.rsplit(".", 1)[0] if "." in target_name else target_name
     segments = [seg for seg in (path or "").replace("\\", "/").split("/") if seg]
-    # Inspect nested subfolders inside a torrent/pack, and strict 2-segment special folders
-    # (e.g. "OP/01.mkv", "/NCED/01.mkv") without matching root library/title folders.
-    nested_subdirs = "/".join(segments[1:-1]) if len(segments) >= 3 else ""
-    two_seg_folder = segments[0].strip() if len(segments) == 2 else ""
+    dir_segments = segments[:-1] if len(segments) >= 2 else []
+    has_regular_episode = bool(_REGULAR_EPISODE_MARKER_PATTERN.search(target_name))
 
     if filetype == "movie":
-        return bool(
-            MOVIE_SPECIAL_EXTRA_PATTERN.search(target_name)
-            or (nested_subdirs and MOVIE_SPECIAL_EXTRA_PATTERN.search(nested_subdirs))
-            or (
-                two_seg_folder
-                and MOVIE_EXACT_SPECIAL_FOLDER_PATTERN.fullmatch(two_seg_folder)
+        if MOVIE_SPECIAL_EXTRA_PATTERN.search(target_name):
+            return True
+        return any(
+            _is_special_folder(
+                seg,
+                allow_bare_ambiguous=False,
+                movie_only=True,
             )
+            for seg in dir_segments
         )
 
-    if two_seg_folder and (
-        ANIME_EXACT_SPECIAL_FOLDER_PATTERN.fullmatch(two_seg_folder)
-        or ANIME_EXACT_UPPER_SPECIAL_FOLDER_PATTERN.fullmatch(two_seg_folder)
+    if ANIME_SPECIALS_PATTERN.search(target_name):
+        return True
+
+    if not has_regular_episode and (
+        ANIME_BARE_DELIMITED_SPECIAL_PATTERN.search(target_name)
+        or ANIME_BARE_STEM_OR_TRAILING_SPECIAL_PATTERN.search(stem)
     ):
         return True
 
-    for candidate in (target_name, nested_subdirs):
-        if not candidate:
-            continue
-        if ANIME_SPECIALS_PATTERN.search(
-            candidate
-        ) or ANIME_DELIMITED_SPECIAL_PATTERN.search(candidate):
-            return True
-
-    return False
+    return any(
+        _is_special_folder(
+            seg,
+            allow_bare_ambiguous=not has_regular_episode,
+            movie_only=False,
+        )
+        for seg in dir_segments
+    )
 
 
 VALID_VIDEO_EXTENSIONS = (
