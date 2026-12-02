@@ -77,7 +77,7 @@ class OverseerrAPI:
     ) -> list["MediaItem"]:
         """Get media requests from `Overseerr`"""
 
-        from program.media.item import MediaItem, Show
+        from program.media.item import MediaItem, Movie, Show
 
         url = f"api/v1/request?take={take}&sort=added"
 
@@ -189,6 +189,8 @@ class OverseerrAPI:
 
                 if request_type == "tv" or tvdb_id is not None:
                     media_items.append(Show(payload))
+                elif request_type == "movie":
+                    media_items.append(Movie(payload))
                 else:
                     media_items.append(MediaItem(payload))
 

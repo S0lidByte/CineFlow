@@ -9,7 +9,7 @@ from loguru import logger
 from pydantic import BaseModel
 
 from program.apis.trakt_api import TraktAPI
-from program.media.item import MediaItem, Show
+from program.media.item import Movie, Show
 from program.program import Program
 from program.services.content.overseerr import Overseerr
 from program.settings import settings_manager
@@ -242,7 +242,7 @@ async def overseerr(request: Request) -> OverseerrWebhookResponse:
         new_item = None
 
         if item_type == "movie" and (tmdb_id or imdb_id):
-            new_item = MediaItem(
+            new_item = Movie(
                 {
                     "tmdb_id": tmdb_id,
                     "imdb_id": imdb_id,

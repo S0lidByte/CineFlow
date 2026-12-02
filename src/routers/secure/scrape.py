@@ -677,7 +677,11 @@ def resolve_media_item(
     if not item and (tmdb_id or tvdb_id or imdb_id):
         try:
             item = db_functions.get_item_by_external_id(
-                imdb_id=imdb_id, tvdb_id=tvdb_id, tmdb_id=tmdb_id, session=session
+                imdb_id=imdb_id,
+                tvdb_id=tvdb_id,
+                tmdb_id=tmdb_id,
+                session=session,
+                media_type=media_type,
             )
         except ValueError:
             pass

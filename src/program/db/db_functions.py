@@ -77,21 +77,45 @@ def get_item_by_id(
         return item
 
 
+def _tmdb_match_clause(
+    media_item_cls: type[Any], tmdb_id: str, item_type: str | None
+) -> Any:
+    """Scope TMDB ID queries by media namespace so movie and TV IDs do not collide."""
+    from sqlalchemy import and_
+
+    tmdb_id_str = str(tmdb_id)
+    if item_type == "movie":
+        return and_(
+            media_item_cls.tmdb_id == tmdb_id_str,
+            media_item_cls.type == "movie",
+        )
+    if item_type in ("tv", "show", "season", "episode"):
+        return and_(
+            media_item_cls.tmdb_id == tmdb_id_str,
+            media_item_cls.type.in_(["show", "season", "episode"]),
+        )
+    return media_item_cls.tmdb_id == tmdb_id_str
+
+
 def get_item_by_external_id(
     imdb_id: str | None = None,
     tvdb_id: str | None = None,
     tmdb_id: str | None = None,
     session: Session | None = None,
+    media_type: str | None = None,
 ) -> "MediaItem | None":
     """
     Retrieve a movie or show by one of its external identifiers.
 
     If a matching show is returned, its seasons and episodes are also loaded. At least one of `imdb_id`, `tvdb_id`, or `tmdb_id` must be provided.
+    When `media_type` is supplied (`"movie"`, `"tv"`, `"show"`), matching is scoped to that media namespace so shared movie/TV TMDB IDs remain unambiguous.
 
     Parameters:
         imdb_id (str | None): IMDb identifier to match.
         tvdb_id (str | None): TVDB identifier to match.
         tmdb_id (str | None): TMDB identifier to match.
+        session (Session | None): Optional SQLAlchemy session to reuse.
+        media_type (str | None): Optional media type scope (`"movie"`, `"tv"`, `"show"`).
 
     Returns:
         MediaItem: The matched movie or show, or `None` if no match is found.
@@ -110,7 +134,7 @@ def get_item_by_external_id(
         conditions.append(MediaItem.tvdb_id == tvdb_id)
 
     if tmdb_id:
-        conditions.append(MediaItem.tmdb_id == tmdb_id)
+        conditions.append(_tmdb_match_clause(MediaItem, tmdb_id, media_type))
 
     if not conditions:
         raise ValueError("At least one external ID must be provided")
@@ -122,8 +146,12 @@ def get_item_by_external_id(
             .where(MediaItem.type.in_(["movie", "show"]))
             .where(or_(*conditions))
         )
+        if media_type == "movie":
+            query = query.where(MediaItem.type == "movie")
+        elif media_type in ("tv", "show"):
+            query = query.where(MediaItem.type == "show")
 
-        item = _s.execute(query).unique().scalar_one_or_none()
+        item = _s.execute(query.order_by(MediaItem.id)).unique().scalars().first()
 
         if item:
             _s.expunge(item)
@@ -153,8 +181,6 @@ def item_exists_by_any_id(
         ValueError: If no identifier is provided.
     """
 
-    from sqlalchemy import and_
-
     from program.media.item import MediaItem
 
     if not any([item_id, tvdb_id, tmdb_id, imdb_id]):
@@ -169,22 +195,7 @@ def item_exists_by_any_id(
         clauses.append(MediaItem.tvdb_id == str(tvdb_id))
 
     if tmdb_id is not None:
-        if item_type == "movie":
-            clauses.append(
-                and_(
-                    MediaItem.tmdb_id == str(tmdb_id),
-                    MediaItem.type == "movie",
-                )
-            )
-        elif item_type in ("show", "season", "episode"):
-            clauses.append(
-                and_(
-                    MediaItem.tmdb_id == str(tmdb_id),
-                    MediaItem.type.in_(["show", "season", "episode"]),
-                )
-            )
-        else:
-            clauses.append(MediaItem.tmdb_id == str(tmdb_id))
+        clauses.append(_tmdb_match_clause(MediaItem, str(tmdb_id), item_type))
 
     if imdb_id is not None:
         clauses.append(MediaItem.imdb_id == str(imdb_id))

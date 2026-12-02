@@ -331,6 +331,32 @@ async def test_c3_overseerr_webhook_tv_creates_show_and_preserves_tmdb_and_tvdb(
     assert added.tvdb_id is None
 
     mock_em.reset_mock()
+    req_movie = await _fake_request(
+        {
+            "notification_type": "MEDIA_APPROVED",
+            "event": "Media Request Automatically Approved",
+            "subject": "Movie 1396",
+            "media": {
+                "media_type": "movie",
+                "status": "PROCESSING",
+                "tmdbId": "1396",
+            },
+            "request": {
+                "request_id": "43",
+                "requestedBy_email": "u@example.com",
+                "requestedBy_username": "user",
+                "requestedBy_avatar": None,
+            },
+        }
+    )
+    resp_movie = await overseerr(req_movie)
+    assert resp_movie.success is True
+    added_movie = mock_em.add_item.call_args.args[0]
+    assert isinstance(added_movie, Movie)
+    assert added_movie.type == "movie"
+    assert added_movie.tmdb_id == "1396"
+
+    mock_em.reset_mock()
     req_both = await _fake_request(
         {
             "notification_type": "MEDIA_APPROVED",
@@ -529,3 +555,71 @@ def test_c3_event_manager_queue_isolates_movie_and_tv_tmdb_namespaces():
         )
         is True
     )
+
+
+def test_c3_overseerr_movie_requests_set_movie_type_for_queue_isolation():
+    from program.apis.overseerr_api import OverseerrAPI
+    from program.managers.event_manager import EventManager
+    from program.types import Event
+
+    api = OverseerrAPI.__new__(OverseerrAPI)
+    api.session = MagicMock()
+    api.session.get.return_value = SimpleNamespace(
+        ok=True,
+        json=lambda: {
+            "results": [
+                {
+                    "id": 15,
+                    "type": "movie",
+                    "status": 2,
+                    "media": {
+                        "id": 15,
+                        "mediaType": "movie",
+                        "tmdbId": 1396,
+                        "tvdbId": None,
+                        "status": 3,
+                    },
+                }
+            ]
+        },
+    )
+
+    items = api.get_media_requests("Overseerr")
+    assert len(items) == 1
+    assert isinstance(items[0], Movie)
+    assert items[0].type == "movie"
+
+    em = EventManager.__new__(EventManager)
+    movie_event = Event(emitted_by="Overseerr", content_item=items[0])
+    tv_candidate = Show({"title": "Breaking Bad", "tmdb_id": "1396"})
+    assert em.item_exists_in_queue(tv_candidate, [movie_event]) is False
+
+
+def test_c3_get_item_by_external_id_handles_shared_tmdb_id_between_movie_and_show():
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+
+    from program.db.base_model import get_base_metadata
+    from program.db.db_functions import get_item_by_external_id
+
+    engine = create_engine("sqlite:///:memory:")
+    get_base_metadata().create_all(engine)
+
+    with Session(engine) as session:
+        session.add(Movie({"title": "Movie 1396", "tmdb_id": "1396"}))
+        session.add(
+            Show({"title": "Breaking Bad", "tvdb_id": "81189", "tmdb_id": "1396"})
+        )
+        session.commit()
+
+        matched_movie = get_item_by_external_id(
+            tmdb_id="1396", session=session, media_type="movie"
+        )
+        matched_show = get_item_by_external_id(
+            tmdb_id="1396", session=session, media_type="tv"
+        )
+        untyped_match = get_item_by_external_id(tmdb_id="1396", session=session)
+
+        assert isinstance(matched_movie, Movie)
+        assert isinstance(matched_show, Show)
+        assert untyped_match is not None
