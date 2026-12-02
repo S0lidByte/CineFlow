@@ -1578,21 +1578,31 @@ async def session_action(
             # Ensure attached to session
             item = session.merge(item)
 
-            # Extract selected file IDs and active seasons from payload
+            # Extract selected file IDs, filenames, overrides, and active seasons from payload
             file_ids = list[int]()
+            selected_filenames = set[str]()
+            file_overrides: dict[tuple[int | None, str], list[tuple[int, int]]] = {}
             active_seasons = set[int]()
 
             if isinstance(data, DebridFile):
-                if data.file_id:
+                if data.file_id is not None:
                     file_ids.append(data.file_id)
+                if data.filename:
+                    selected_filenames.add(data.filename)
             else:
-                # Extract file IDs and Season numbers
+                # Extract file IDs, overrides, and Season numbers
                 root_data = data.root
                 for season_num, episodes in root_data.items():
                     active_seasons.add(season_num)
-                    for ep_data in episodes.values():
-                        if ep_data.file_id:
+                    for episode_num, ep_data in episodes.items():
+                        if ep_data.file_id is not None:
                             file_ids.append(ep_data.file_id)
+                        if ep_data.filename:
+                            selected_filenames.add(ep_data.filename)
+                            key = (ep_data.file_id, ep_data.filename)
+                            file_overrides.setdefault(key, []).append(
+                                (season_num, episode_num)
+                            )
 
             # Construct synthetic Stream object for the downloader
             # We use RTN to parse the release title to satisfy Stream requirements
@@ -1627,6 +1637,8 @@ async def session_action(
                 stream=stream,
                 service=session_service,  # Use service selected in session
                 file_ids=file_ids,
+                selected_filenames=selected_filenames,
+                file_overrides=file_overrides or None,
             )
 
             if not success:

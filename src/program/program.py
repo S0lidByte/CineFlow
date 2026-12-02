@@ -662,16 +662,16 @@ class Program(threading.Thread):
 
     def _handle_realdebrid_poll_transfer(
         self, op: OperationLedger, payload: dict[str, Any]
-    ) -> None:
+    ) -> Any:
         """
         Durable outbox worker handler for 'realdebrid.poll_transfer' operations.
-        Polls active transfer and ingests into CineFlow once cloud download completes.
+        Polls active transfer and reschedules if still downloading, or ingests when ready.
         """
         from program.services.downloaders.realdebrid_transfers import (
             rd_transfers_service,
         )
 
-        rd_transfers_service.poll_and_ingest_transfers()
+        return rd_transfers_service.poll_transfer_operation(op, payload)
 
     def stop(self):
         if not self.initialized:

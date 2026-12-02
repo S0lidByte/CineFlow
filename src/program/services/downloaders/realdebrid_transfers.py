@@ -21,12 +21,18 @@ from RTN import Torrent, parse
 from sqlalchemy import func, select, update
 
 from program.contracts.dispatcher import (
+    DeferredOperationResult,
     notify_outbox_dispatcher,
     publish_outbox_lifecycle_event,
 )
+from program.contracts.errors import (
+    ProviderError,
+    ProviderRateLimitError,
+    ProviderUnavailableError,
+)
 from program.contracts.operation_ledger import OperationLedger, enqueue_operation
 from program.db.db import db_session
-from program.media.item import MediaItem, ProcessedItemType
+from program.media.item import MediaItem, ProcessedItemType, Season, Show
 from program.media.models import ActiveStream
 from program.media.state import States
 from program.media.stream import Stream
@@ -1346,6 +1352,373 @@ class RealDebridTransfersService:
                 transfer_id=transfer_id,
             )
 
+    @staticmethod
+    def _item_has_filesystem_entries(item: MediaItem) -> bool:
+        """Return whether the target movie/episode or full show/season hierarchy already has files."""
+        if isinstance(item, Show):
+            episodes = [
+                ep
+                for season in getattr(item, "seasons", [])
+                if getattr(season, "number", 0) != 0
+                and getattr(season, "last_state", None) != States.Unreleased
+                for ep in getattr(season, "episodes", [])
+                if getattr(ep, "last_state", None) != States.Unreleased
+            ]
+            if not episodes:
+                return False
+            return all(bool(getattr(ep, "filesystem_entries", [])) for ep in episodes)
+        if isinstance(item, Season):
+            episodes = [
+                ep
+                for ep in getattr(item, "episodes", [])
+                if getattr(ep, "last_state", None) != States.Unreleased
+            ]
+            if not episodes:
+                return False
+            return all(bool(getattr(ep, "filesystem_entries", [])) for ep in episodes)
+        return len(getattr(item, "filesystem_entries", [])) > 0
+
+    @staticmethod
+    def _apply_ingested_state(item: MediaItem) -> None:
+        """Transition ingested items (and Show/Season children/parents) safely."""
+        if isinstance(item, Show):
+            for season in getattr(item, "seasons", []):
+                if getattr(season, "last_state", None) == States.Unreleased:
+                    continue
+                season_changed = False
+                for ep in getattr(season, "episodes", []):
+                    if getattr(ep, "last_state", None) == States.Unreleased:
+                        continue
+                    if getattr(ep, "filesystem_entries", []) and getattr(
+                        ep, "last_state", getattr(ep, "state", None)
+                    ) not in (
+                        States.Downloaded,
+                        States.Symlinked,
+                        States.Completed,
+                    ):
+                        ep.store_state(States.Downloaded)
+                        season_changed = True
+                if season_changed and hasattr(season, "store_state"):
+                    season.store_state(None)
+            item.store_state(None)
+            return
+
+        if isinstance(item, Season):
+            for ep in getattr(item, "episodes", []):
+                if getattr(ep, "last_state", None) == States.Unreleased:
+                    continue
+                if getattr(ep, "filesystem_entries", []) and getattr(
+                    ep, "last_state", getattr(ep, "state", None)
+                ) not in (
+                    States.Downloaded,
+                    States.Symlinked,
+                    States.Completed,
+                ):
+                    ep.store_state(States.Downloaded)
+            item.store_state(None)
+            parent = getattr(item, "parent", None)
+            if parent is not None and hasattr(parent, "store_state"):
+                parent.store_state(None)
+            return
+
+        item.store_state(States.Downloaded)
+        parent = getattr(item, "parent", None)
+        if parent is not None and hasattr(parent, "store_state"):
+            parent_state = getattr(
+                parent,
+                "last_state",
+                getattr(parent, "state", None),
+            )
+            if parent_state in (
+                States.Unknown,
+                States.Requested,
+                States.Indexed,
+                States.Scraped,
+            ):
+                parent.store_state(States.Downloaded)
+        top_parent = getattr(parent, "parent", None) if parent else None
+        if top_parent is not None and hasattr(top_parent, "store_state"):
+            top_state = getattr(
+                top_parent,
+                "last_state",
+                getattr(top_parent, "state", None),
+            )
+            if top_state in (
+                States.Unknown,
+                States.Requested,
+                States.Indexed,
+                States.Scraped,
+            ):
+                top_parent.store_state(States.Downloaded)
+
+    def _ingest_completed_transfer(
+        self,
+        session: Any,
+        rd: RealDebridDownloader,
+        *,
+        tid: str,
+        thash: str,
+        raw_filename: str,
+        matched_item: MediaItem,
+        torrent_info: Any = None,
+    ) -> bool:
+        """Ingest one downloaded Real-Debrid transfer into CineFlow and apply states."""
+        stream = (
+            session.execute(select(Stream).filter(func.lower(Stream.infohash) == thash))
+            .scalars()
+            .first()
+        )
+        if not stream:
+            raw_title = raw_filename or "Media"
+            parsed_data = parse(raw_title)
+            stream = Stream(
+                Torrent(
+                    raw_title=raw_title,
+                    infohash=thash,
+                    data=parsed_data,
+                    rank=0,
+                    lev_ratio=1.0,
+                )
+            )
+            session.add(stream)
+            session.flush()
+
+        if stream not in matched_item.streams:
+            matched_item.streams.append(stream)
+
+        downloader = None
+        try:
+            from kink import di
+
+            from program.program import Program
+
+            if Program in di:
+                prog = di[Program]
+                if prog and prog.services is not None:
+                    downloader = prog.services.downloader
+        except Exception:
+            pass
+
+        if not downloader:
+            return False
+
+        container = None
+        c_info = None
+        try:
+            item_type: ProcessedItemType = (
+                matched_item.type if matched_item.type != "mediaitem" else "movie"
+            )
+            torrent_result = rd._process_torrent(  # pyright: ignore[reportPrivateUsage]
+                tid, thash, item_type
+            )
+            container, _, c_info = torrent_result
+        except Exception:
+            container = None
+
+        if container and container.files:
+            download_result = DownloadedTorrent(
+                id=tid,
+                info=c_info or torrent_info or rd.get_torrent_info(tid),
+                infohash=thash,
+                container=container,
+            )
+            ok = downloader.update_item_attributes(matched_item, download_result, rd)
+        else:
+            ok = downloader.start_manual_download(
+                item=matched_item,
+                stream=stream,
+                service=rd,
+            )
+
+        if not ok:
+            return False
+
+        self._apply_ingested_state(matched_item)
+        return True
+
+    @staticmethod
+    def _complete_pending_poll_ops(
+        session: Any,
+        *,
+        media_item_id: int | None,
+        status: str,
+        error_classification: str | None = None,
+        error_message: str | None = None,
+    ) -> None:
+        """Complete or fail pending realdebrid.poll_transfer rows without stealing processing leases."""
+        if not media_item_id:
+            return
+        now = datetime.now(UTC)
+        values: dict[str, Any] = {
+            "status": status,
+            "completed_at": now,
+            "updated_at": now,
+        }
+        if error_classification is not None:
+            values["error_classification"] = error_classification
+        if error_message is not None:
+            values["error_message"] = error_message
+
+        session.execute(
+            update(OperationLedger)
+            .where(
+                OperationLedger.media_item_id == media_item_id,
+                OperationLedger.operation_type == "realdebrid.poll_transfer",
+                OperationLedger.status == "pending",
+            )
+            .values(**values)
+        )
+        session.commit()
+
+    @staticmethod
+    def _emit_post_ingest_events(matched_item: MediaItem, tid: str) -> None:
+        try:
+            from kink import di
+
+            from program.program import Program
+
+            if Program in di and matched_item.id:
+                di[Program].em.add_event(Event("Downloader", matched_item.id))
+        except Exception as e:
+            logger.debug(f"Failed to emit Downloader event for #{matched_item.id}: {e}")
+        publish_outbox_lifecycle_event(
+            "operation_completed",
+            {
+                "transfer_id": tid,
+                "media_item_id": matched_item.id,
+            },
+        )
+
+    def poll_transfer_operation(
+        self,
+        op: OperationLedger,
+        payload: dict[str, Any],
+        rd: RealDebridDownloader | None = None,
+    ) -> DeferredOperationResult | None:
+        """
+        Execute one durable outbox poll cycle for a specific Real-Debrid transfer.
+
+        Returns DeferredOperationResult while the transfer is still active so the
+        outbox reschedules instead of falsely completing; raises non-transient ProviderError
+        on terminal failure/deletion; returns None once downloaded and ingested.
+        """
+        tid = str(payload.get("torrent_id") or "")
+        if not tid:
+            self.poll_and_ingest_transfers(rd)
+            return None
+
+        if rd is None:
+            rd = _get_rd_downloader()
+        if not rd:
+            raise ProviderUnavailableError(
+                "Real-Debrid downloader is not configured or unavailable",
+                provider_name="realdebrid",
+            )
+
+        try:
+            info = rd.get_torrent_info(tid)
+        except CircuitBreakerOpen:
+            raise
+        except RealDebridError as err:
+            msg = str(err)
+            lower_msg = msg.lower()
+            if "[404]" in lower_msg or "not found" in lower_msg:
+                raise ProviderError(
+                    f"Real-Debrid torrent {tid} was not found: {msg}",
+                    provider_name="realdebrid",
+                    status_code=404,
+                    is_transient=False,
+                    raw_error=err,
+                ) from err
+            if "[429]" in lower_msg or "rate limit" in lower_msg:
+                raise ProviderRateLimitError(
+                    msg,
+                    provider_name="realdebrid",
+                    status_code=429,
+                    raw_error=err,
+                ) from err
+            raise ProviderUnavailableError(
+                msg,
+                provider_name="realdebrid",
+                raw_error=err,
+            ) from err
+
+        status = str(info.status or "").lower()
+        if status in ("error", "magnet_error", "virus", "dead"):
+            raise ProviderError(
+                f"Real-Debrid torrent {tid} failed with status: {status}",
+                provider_name="realdebrid",
+                is_transient=False,
+            )
+
+        if status != "downloaded":
+            return DeferredOperationResult(
+                delay_seconds=15.0,
+                reason=f"Real-Debrid transfer {tid} is {status} ({info.progress:.1f}%)",
+                reset_attempts=True,
+            )
+
+        thash = str(info.infohash or payload.get("infohash") or "").lower()
+        with db_session() as session:
+            matched_item: MediaItem | None = None
+            if op.media_item_id:
+                matched_item = session.get(MediaItem, op.media_item_id)
+            if matched_item is None:
+                active_items = (
+                    session.execute(
+                        select(MediaItem).filter(MediaItem.active_stream.is_not(None))
+                    )
+                    .scalars()
+                    .all()
+                )
+                for candidate in active_items:
+                    as_id = str(getattr(candidate.active_stream, "id", ""))
+                    as_hash = str(
+                        getattr(candidate.active_stream, "infohash", "")
+                    ).lower()
+                    if as_id == tid or (thash and as_hash == thash):
+                        matched_item = candidate
+                        break
+
+            if matched_item is None:
+                logger.debug(
+                    f"Real-Debrid transfer {tid} completed, but target item is no longer tracked"
+                )
+                return None
+
+            state_val = getattr(matched_item.state, "value", str(matched_item.state))
+            has_files = self._item_has_filesystem_entries(matched_item)
+            if (
+                state_val
+                in (
+                    States.Downloaded.value,
+                    States.Completed.value,
+                    States.Symlinked.value,
+                )
+                or has_files
+            ):
+                return None
+
+            ingested = self._ingest_completed_transfer(
+                session,
+                rd,
+                tid=tid,
+                thash=thash,
+                raw_filename=str(info.name or "Media"),
+                matched_item=matched_item,
+                torrent_info=info,
+            )
+            if not ingested:
+                raise ProviderUnavailableError(
+                    f"Real-Debrid transfer {tid} is downloaded but ingestion returned False",
+                    provider_name="realdebrid",
+                )
+            session.commit()
+
+        self._emit_post_ingest_events(matched_item, tid)
+        self.invalidate_cache()
+        return None
+
     def poll_and_ingest_transfers(
         self, rd: RealDebridDownloader | None = None
     ) -> dict[str, int]:
@@ -1398,7 +1771,7 @@ class RealDebridTransfersService:
                     state_val = getattr(
                         matched_item.state, "value", str(matched_item.state)
                     )
-                    has_files = len(getattr(matched_item, "filesystem_entries", [])) > 0
+                    has_files = self._item_has_filesystem_entries(matched_item)
 
                     if (
                         state_val
@@ -1409,182 +1782,40 @@ class RealDebridTransfersService:
                         )
                         and not has_files
                     ):
-                        # Ingest into CineFlow
-                        stream = (
-                            session.execute(
-                                select(Stream).filter(
-                                    func.lower(Stream.infohash) == thash
-                                )
-                            )
-                            .scalars()
-                            .first()
-                        )
-                        if not stream:
-                            raw_name = str(t.get("filename", "") or "Media")
-                            parsed_data = parse(raw_name)
-                            stream = Stream(
-                                Torrent(
-                                    raw_title=raw_name,
-                                    infohash=thash,
-                                    data=parsed_data,
-                                    rank=0,
-                                    lev_ratio=1.0,
-                                )
-                            )
-                            session.add(stream)
-                            session.flush()
-
-                        if stream not in matched_item.streams:
-                            matched_item.streams.append(stream)
-
-                        # Attempt ingestion via Downloader
-                        downloader = None
                         try:
-                            from kink import di
-
-                            from program.program import Program
-
-                            if Program in di:
-                                prog = di[Program]
-                                if prog and prog.services is not None:
-                                    downloader = prog.services.downloader
-                        except Exception:
-                            pass
-
-                        if downloader:
-                            try:
-                                container = None
-                                c_info = None
-                                try:
-                                    item_type: ProcessedItemType = (
-                                        matched_item.type
-                                        if matched_item.type != "mediaitem"
-                                        else "movie"
-                                    )
-                                    torrent_result = rd._process_torrent(  # pyright: ignore[reportPrivateUsage]
-                                        tid, thash, item_type
-                                    )
-                                    container, _, c_info = torrent_result
-                                except Exception:
-                                    container = None
-
-                                if container and container.files:
-                                    download_result = DownloadedTorrent(
-                                        id=tid,
-                                        info=c_info or rd.get_torrent_info(tid),
-                                        infohash=thash,
-                                        container=container,
-                                    )
-                                    ok = downloader.update_item_attributes(
-                                        matched_item, download_result, rd
-                                    )
-                                else:
-                                    ok = downloader.start_manual_download(
-                                        item=matched_item,
-                                        stream=stream,
-                                        service=rd,
-                                    )
-                                if ok:
-                                    matched_item.store_state(States.Downloaded)
-                                    parent = getattr(matched_item, "parent", None)
-                                    if parent is not None and hasattr(
-                                        parent, "store_state"
-                                    ):
-                                        parent_state = getattr(
-                                            parent,
-                                            "last_state",
-                                            getattr(parent, "state", None),
-                                        )
-                                        if parent_state in (
-                                            States.Unknown,
-                                            States.Requested,
-                                            States.Indexed,
-                                            States.Scraped,
-                                        ):
-                                            parent.store_state(States.Downloaded)
-                                    top_parent = (
-                                        getattr(parent, "parent", None)
-                                        if parent
-                                        else None
-                                    )
-                                    if top_parent is not None and hasattr(
-                                        top_parent, "store_state"
-                                    ):
-                                        top_state = getattr(
-                                            top_parent,
-                                            "last_state",
-                                            getattr(top_parent, "state", None),
-                                        )
-                                        if top_state in (
-                                            States.Unknown,
-                                            States.Requested,
-                                            States.Indexed,
-                                            States.Scraped,
-                                        ):
-                                            top_parent.store_state(States.Downloaded)
-                                    ingested_count += 1
-                                    logger.success(
-                                        f"Successfully ingested completed Real-Debrid transfer {tid} for {matched_item.log_string}"
-                                    )
-                                    now = datetime.now(UTC)
-                                    session.execute(
-                                        update(OperationLedger)
-                                        .where(
-                                            OperationLedger.media_item_id
-                                            == matched_item.id,
-                                            OperationLedger.status.in_(
-                                                ["pending", "processing"]
-                                            ),
-                                        )
-                                        .values(
-                                            status="completed",
-                                            completed_at=now,
-                                            updated_at=now,
-                                        )
-                                    )
-                                    session.commit()
-                                    try:
-                                        from kink import di
-
-                                        from program.program import Program
-
-                                        if Program in di and matched_item.id:
-                                            di[Program].em.add_event(
-                                                Event("Downloader", matched_item.id)
-                                            )
-                                    except Exception as e:
-                                        logger.debug(
-                                            f"Failed to emit Downloader event for #{matched_item.id}: {e}"
-                                        )
-                                    publish_outbox_lifecycle_event(
-                                        "operation_completed",
-                                        {
-                                            "transfer_id": tid,
-                                            "media_item_id": matched_item.id,
-                                        },
-                                    )
-                            except Exception as err:
-                                logger.warning(
-                                    f"Ingestion failed for transfer {tid} and item {matched_item.id}: {err}"
+                            ok = self._ingest_completed_transfer(
+                                session,
+                                rd,
+                                tid=tid,
+                                thash=thash,
+                                raw_filename=str(t.get("filename", "") or "Media"),
+                                matched_item=matched_item,
+                            )
+                            if ok:
+                                ingested_count += 1
+                                logger.success(
+                                    f"Successfully ingested completed Real-Debrid transfer {tid} for {matched_item.log_string}"
                                 )
+                                session.commit()
+                                self._complete_pending_poll_ops(
+                                    session,
+                                    media_item_id=matched_item.id,
+                                    status="completed",
+                                )
+                                self._emit_post_ingest_events(matched_item, tid)
+                        except Exception as err:
+                            session.rollback()
+                            logger.warning(
+                                f"Ingestion failed for transfer {tid} and item {matched_item.id}: {err}"
+                            )
                 elif status in ("error", "magnet_error", "virus", "dead"):
-                    # Mark active operations failed
-                    now = datetime.now(UTC)
-                    session.execute(
-                        update(OperationLedger)
-                        .where(
-                            OperationLedger.media_item_id == matched_item.id,
-                            OperationLedger.status.in_(["pending", "processing"]),
-                        )
-                        .values(
-                            status="failed",
-                            error_classification="TorrentFailed",
-                            error_message=f"Real-Debrid torrent {tid} failed with status: {status}",
-                            completed_at=now,
-                            updated_at=now,
-                        )
+                    self._complete_pending_poll_ops(
+                        session,
+                        media_item_id=matched_item.id,
+                        status="failed",
+                        error_classification="TorrentFailed",
+                        error_message=f"Real-Debrid torrent {tid} failed with status: {status}",
                     )
-                    session.commit()
 
             # Direct lookup for any active items whose transfer was not in the first 100 batch
             polled_tids = {str(t.get("id", "")) for t in raw_torrents}
@@ -1610,9 +1841,7 @@ class RealDebridTransfersService:
                         state_val = getattr(
                             unseen_item.state, "value", str(unseen_item.state)
                         )
-                        has_files = (
-                            len(getattr(unseen_item, "filesystem_entries", [])) > 0
-                        )
+                        has_files = self._item_has_filesystem_entries(unseen_item)
                         if (
                             state_val
                             not in (
@@ -1622,180 +1851,41 @@ class RealDebridTransfersService:
                             )
                             and not has_files
                         ):
-                            stream = (
-                                session.execute(
-                                    select(Stream).filter(
-                                        func.lower(Stream.infohash) == t_hash
-                                    )
-                                )
-                                .scalars()
-                                .first()
-                            )
-                            if not stream:
-                                raw_name = str(info.name or "Media")
-                                parsed_data = parse(raw_name)
-                                stream = Stream(
-                                    Torrent(
-                                        raw_title=raw_name,
-                                        infohash=t_hash,
-                                        data=parsed_data,
-                                        rank=0,
-                                        lev_ratio=1.0,
-                                    )
-                                )
-                                session.add(stream)
-                                session.flush()
-                            if stream not in unseen_item.streams:
-                                unseen_item.streams.append(stream)
-
-                            downloader = None
                             try:
-                                from kink import di
-
-                                from program.program import Program
-
-                                if Program in di:
-                                    prog = di[Program]
-                                    if prog and prog.services is not None:
-                                        downloader = prog.services.downloader
-                            except Exception:
-                                pass
-
-                            if downloader:
-                                try:
-                                    u_container = None
-                                    u_c_info = None
-                                    try:
-                                        u_type: ProcessedItemType = (
-                                            unseen_item.type
-                                            if unseen_item.type != "mediaitem"
-                                            else "movie"
-                                        )
-                                        u_torrent_result = rd._process_torrent(  # pyright: ignore[reportPrivateUsage]
-                                            as_id, t_hash, u_type
-                                        )
-                                        u_container, _, u_c_info = u_torrent_result
-                                    except Exception:
-                                        u_container = None
-
-                                    if u_container and u_container.files:
-                                        u_download_result = DownloadedTorrent(
-                                            id=as_id,
-                                            info=u_c_info or info,
-                                            infohash=t_hash,
-                                            container=u_container,
-                                        )
-                                        ok = downloader.update_item_attributes(
-                                            unseen_item, u_download_result, rd
-                                        )
-                                    else:
-                                        ok = downloader.start_manual_download(
-                                            item=unseen_item,
-                                            stream=stream,
-                                            service=rd,
-                                        )
-                                    if ok:
-                                        unseen_item.store_state(States.Downloaded)
-                                        parent = getattr(unseen_item, "parent", None)
-                                        if parent is not None and hasattr(
-                                            parent, "store_state"
-                                        ):
-                                            parent_state = getattr(
-                                                parent,
-                                                "last_state",
-                                                getattr(parent, "state", None),
-                                            )
-                                            if parent_state in (
-                                                States.Unknown,
-                                                States.Requested,
-                                                States.Indexed,
-                                                States.Scraped,
-                                            ):
-                                                parent.store_state(States.Downloaded)
-                                        top_parent = (
-                                            getattr(parent, "parent", None)
-                                            if parent
-                                            else None
-                                        )
-                                        if top_parent is not None and hasattr(
-                                            top_parent, "store_state"
-                                        ):
-                                            top_state = getattr(
-                                                top_parent,
-                                                "last_state",
-                                                getattr(top_parent, "state", None),
-                                            )
-                                            if top_state in (
-                                                States.Unknown,
-                                                States.Requested,
-                                                States.Indexed,
-                                                States.Scraped,
-                                            ):
-                                                top_parent.store_state(
-                                                    States.Downloaded
-                                                )
-                                        ingested_count += 1
-                                        logger.success(
-                                            f"Successfully ingested completed direct-polled Real-Debrid transfer {as_id} for {unseen_item.log_string}"
-                                        )
-                                        now = datetime.now(UTC)
-                                        session.execute(
-                                            update(OperationLedger)
-                                            .where(
-                                                OperationLedger.media_item_id
-                                                == unseen_item.id,
-                                                OperationLedger.status.in_(
-                                                    ["pending", "processing"]
-                                                ),
-                                            )
-                                            .values(
-                                                status="completed",
-                                                completed_at=now,
-                                                updated_at=now,
-                                            )
-                                        )
-                                        session.commit()
-                                        try:
-                                            from kink import di
-
-                                            from program.program import Program
-
-                                            if Program in di and unseen_item.id:
-                                                di[Program].em.add_event(
-                                                    Event("Downloader", unseen_item.id)
-                                                )
-                                        except Exception as e:
-                                            logger.debug(
-                                                f"Failed to emit Downloader event for #{unseen_item.id}: {e}"
-                                            )
-                                        publish_outbox_lifecycle_event(
-                                            "operation_completed",
-                                            {
-                                                "transfer_id": as_id,
-                                                "media_item_id": unseen_item.id,
-                                            },
-                                        )
-                                except Exception as err:
-                                    logger.warning(
-                                        f"Direct ingestion failed for transfer {as_id} and item {unseen_item.id}: {err}"
+                                ok = self._ingest_completed_transfer(
+                                    session,
+                                    rd,
+                                    tid=as_id,
+                                    thash=t_hash,
+                                    raw_filename=str(info.name or "Media"),
+                                    matched_item=unseen_item,
+                                    torrent_info=info,
+                                )
+                                if ok:
+                                    ingested_count += 1
+                                    logger.success(
+                                        f"Successfully ingested completed direct-polled Real-Debrid transfer {as_id} for {unseen_item.log_string}"
                                     )
+                                    session.commit()
+                                    self._complete_pending_poll_ops(
+                                        session,
+                                        media_item_id=unseen_item.id,
+                                        status="completed",
+                                    )
+                                    self._emit_post_ingest_events(unseen_item, as_id)
+                            except Exception as err:
+                                session.rollback()
+                                logger.warning(
+                                    f"Direct ingestion failed for transfer {as_id} and item {unseen_item.id}: {err}"
+                                )
                     elif t_status in ("error", "magnet_error", "virus", "dead"):
-                        now = datetime.now(UTC)
-                        session.execute(
-                            update(OperationLedger)
-                            .where(
-                                OperationLedger.media_item_id == unseen_item.id,
-                                OperationLedger.status.in_(["pending", "processing"]),
-                            )
-                            .values(
-                                status="failed",
-                                error_classification="TorrentFailed",
-                                error_message=f"Real-Debrid torrent {as_id} failed with status: {t_status}",
-                                completed_at=now,
-                                updated_at=now,
-                            )
+                        self._complete_pending_poll_ops(
+                            session,
+                            media_item_id=unseen_item.id,
+                            status="failed",
+                            error_classification="TorrentFailed",
+                            error_message=f"Real-Debrid torrent {as_id} failed with status: {t_status}",
                         )
-                        session.commit()
                 except Exception as e:
                     logger.debug(f"Direct polling for transfer {as_id} failed: {e}")
 
