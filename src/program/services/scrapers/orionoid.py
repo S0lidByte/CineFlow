@@ -229,24 +229,7 @@ class Orionoid(ScraperService[OrionoidConfig]):
                 f"Circuit breaker OPEN for Orionoid; skipping {item.log_string}"
             )
         except Exception as e:
-            from requests import HTTPError
-
-            if (
-                isinstance(e, HTTPError)
-                and e.response is not None
-                and e.response.status_code == 429
-            ):
-                from program.utils.exceptions import RateLimitError
-
-                retry_after = e.response.headers.get("Retry-After")
-                raise RateLimitError(
-                    "Orionoid rate limit exceeded",
-                    retry_after=int(retry_after) if retry_after else None,
-                )
-            if "rate limit" in str(e).lower() or "429" in str(e):
-                from program.utils.exceptions import RateLimitError
-
-                raise RateLimitError("Orionoid rate limit exceeded")
+            self._reraise_if_rate_limit(e, "Orionoid")
             logger.debug(
                 f"Orionoid exception for item: {item.log_string} - Exception: {str(e)}"
             )
@@ -306,21 +289,39 @@ class Orionoid(ScraperService[OrionoidConfig]):
             timeout=self.timeout,
         )
 
+        if not response.ok:
+            if response.status_code == 429:
+                self._raise_for_http_error(response, "Orionoid")
+            try:
+                error = OrionoidErrorResponse.model_validate(response.json())
+                logger.error(
+                    f"Orionoid scrape failed for {item.log_string}: {error.result.message}"
+                )
+            except (ValueError, ValidationError):
+                pass
+            self._raise_for_http_error(response, "Orionoid")
+
         try:
-            error = OrionoidErrorResponse.model_validate(response.json())
+            payload = response.json()
+        except ValueError:
+            logger.warning(f"Orionoid returned invalid JSON for {item.log_string}")
+            return {}
+
+        try:
+            error = OrionoidErrorResponse.model_validate(payload)
 
             if error.result.type == "streammissing":
                 logger.log("NOT_FOUND", f"No streams found for {item.log_string}")
             else:
                 logger.error(
-                    f"Orionoid scrape failed for {item.log_string}: {response.text}"
+                    f"Orionoid scrape failed for {item.log_string}: {error.result.message}"
                 )
 
             return {}
         except ValidationError:
             pass
 
-        data = OrionoidScrapeResponse.model_validate(response.json())
+        data = OrionoidScrapeResponse.model_validate(payload)
 
         if not data.data:
             logger.log("NOT_FOUND", f"No streams found for {item.log_string}")

@@ -6,6 +6,7 @@ import regex
 from kink import di
 from loguru import logger
 
+from program.apis.tmdb_api import TMDBApi
 from program.apis.trakt_api import TraktAPI
 from program.apis.tvdb_api import SeriesRelease, TVDBApi
 from program.core.runner import MediaItemGenerator, RunnerResult
@@ -23,6 +24,37 @@ class TVDBIndexer(BaseIndexer):
 
         self.api = di[TVDBApi]
         self.trakt_api = di[TraktAPI]
+        try:
+            self.tmdb_api: TMDBApi | None = di[TMDBApi]
+        except Exception:
+            self.tmdb_api = None
+
+    def _resolve_ids_from_tmdb(
+        self, tmdb_id: str | None
+    ) -> tuple[str | None, str | None]:
+        """Resolve (imdb_id, tvdb_id) for a TV series from its TMDB ID."""
+        if not tmdb_id:
+            return None, None
+
+        tmdb_api = getattr(self, "tmdb_api", None)
+        if tmdb_api is None:
+            try:
+                tmdb_api = di[TMDBApi]
+            except Exception:
+                return None, None
+
+        try:
+            external_ids = tmdb_api.get_tv_external_ids(str(tmdb_id))
+        except Exception as e:
+            logger.debug(f"Failed to resolve TMDB TV ID {tmdb_id}: {e}")
+            return None, None
+
+        if not external_ids:
+            return None, None
+
+        resolved_tvdb = str(external_ids.tvdb_id) if external_ids.tvdb_id else None
+        resolved_imdb = external_ids.imdb_id or None
+        return resolved_imdb, resolved_tvdb
 
     def run(
         self,
@@ -38,9 +70,9 @@ class TVDBIndexer(BaseIndexer):
 
             return
 
-        if not (item.imdb_id or item.tvdb_id):
+        if not (item.imdb_id or item.tvdb_id or item.tmdb_id):
             logger.error(
-                f"Item {item.log_string} does not have an imdb_id or tvdb_id, cannot index it"
+                f"Item {item.log_string} does not have an imdb_id, tvdb_id, or tmdb_id, cannot index it"
             )
 
             return
@@ -52,7 +84,9 @@ class TVDBIndexer(BaseIndexer):
                     "On-demand indexing triggered for Formula 1: Drive to Survive (TVDB: 359913)"
                 )
 
-            if indexed_item := self._create_show_from_id(item.imdb_id, item.tvdb_id):
+            if indexed_item := self._create_show_from_id(
+                item.imdb_id, item.tvdb_id, tmdb_id=item.tmdb_id
+            ):
                 indexed_item = self.copy_items(item, indexed_item)
                 indexed_item.indexed_at = datetime.now()
 
@@ -98,6 +132,11 @@ class TVDBIndexer(BaseIndexer):
 
             tvdb_id = show.tvdb_id
             imdb_id = show.imdb_id
+
+            if not tvdb_id and not imdb_id and show.tmdb_id:
+                resolved_imdb, resolved_tvdb = self._resolve_ids_from_tmdb(show.tmdb_id)
+                imdb_id = resolved_imdb or imdb_id
+                tvdb_id = resolved_tvdb or tvdb_id
 
             if not tvdb_id and not imdb_id:
                 logger.error(f"Show {show.log_string} has no TVDB or IMDB ID")
@@ -235,9 +274,17 @@ class TVDBIndexer(BaseIndexer):
             return False
 
     def _create_show_from_id(
-        self, imdb_id: str | None = None, tvdb_id: str | None = None
+        self,
+        imdb_id: str | None = None,
+        tvdb_id: str | None = None,
+        tmdb_id: str | None = None,
     ) -> Show | None:
         """Create a show item from TVDB using available IDs."""
+
+        if not imdb_id and not tvdb_id and tmdb_id:
+            resolved_imdb, resolved_tvdb = self._resolve_ids_from_tmdb(tmdb_id)
+            imdb_id = resolved_imdb or imdb_id
+            tvdb_id = resolved_tvdb or tvdb_id
 
         if not imdb_id and not tvdb_id:
             logger.error("No IMDB ID or TVDB ID provided")
@@ -249,7 +296,9 @@ class TVDBIndexer(BaseIndexer):
                 show_details = self.api.get_series(tvdb_id)
 
                 if show_details:
-                    show_item = self._map_show_from_tvdb_data(show_details, imdb_id)
+                    show_item = self._map_show_from_tvdb_data(
+                        show_details, imdb_id, tmdb_id=tmdb_id
+                    )
 
                     if show_item:
                         self._add_seasons_to_show(show_item, show_details)
@@ -273,7 +322,7 @@ class TVDBIndexer(BaseIndexer):
 
                         if show_details:
                             show_item = self._map_show_from_tvdb_data(
-                                show_details, imdb_id
+                                show_details, imdb_id, tmdb_id=tmdb_id
                             )
 
                             if show_item:
@@ -292,6 +341,7 @@ class TVDBIndexer(BaseIndexer):
         self,
         show_data: SeriesRelease,
         imdb_id: str | None = None,
+        tmdb_id: str | None = None,
     ) -> Show | None:
         """Map TVDB show data to our Show object."""
         try:
@@ -389,7 +439,7 @@ class TVDBIndexer(BaseIndexer):
                         else None
                     ),
                     "tvdb_id": str(show_data.id),
-                    "tmdb_id": None,
+                    "tmdb_id": str(tmdb_id) if tmdb_id else None,
                     "imdb_id": imdb_id,
                     "aired_at": aired_at,
                     "genres": genres_lower,
