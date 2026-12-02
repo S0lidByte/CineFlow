@@ -401,7 +401,7 @@ def test_cache_concurrent_titles_use_different_shards(tmp_path: Path) -> None:
 def test_cache_get_disk_io_off_trio_thread(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """File reads must go through trio.to_thread so the FUSE loop stays free."""
+    """Disk writes and cold RAM-miss reads must go through trio.to_thread so FUSE stays free."""
     cache = _make_cache(tmp_path)
     payload = b"thread-offload-payload"
     calls: list[str] = []
@@ -415,11 +415,22 @@ def test_cache_get_disk_io_off_trio_thread(
 
     async def _run() -> None:
         await cache.put("movie.mkv", 0, payload)
-        got = await cache.get("movie.mkv", 0, len(payload) - 1)
-        assert got == payload
+        # put() pre-warms RAM so an immediate get() skips disk read altogether
+        got_hot = await cache.get("movie.mkv", 0, len(payload) - 1)
+        assert got_hot == payload
+        assert not any(
+            c in calls for c in ("_read_file_slice", "_read_file_slice_timed")
+        )
+
+        # Evict from RAM to verify cold disk read still runs off the Trio event loop
+        with cache._thread_lock:
+            cache._memory_chunks.clear()
+            cache._memory_chunks_bytes = 0
+        got_cold = await cache.get("movie.mkv", 0, len(payload) - 1)
+        assert got_cold == payload
 
     trio.run(_run)
-    assert "_write_file_bytes" in calls
+    assert calls.count("_write_chunk_and_metadata") == 1
     assert any(c in calls for c in ("_read_file_slice", "_read_file_slice_timed"))
 
 
@@ -473,7 +484,7 @@ def test_cache_eviction_handles_index_inconsistency_deterministically(
 def test_cache_in_memory_slice_acceleration_eliminates_disk_io(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Subsequent slice reads within a cached chunk must be served from memory with 0 disk I/O."""
+    """put() warms RAM for 0-read hot hits, and cold disk reads warm RAM for subsequent slices."""
     cache = _make_cache(tmp_path)
     chunk_payload = b"X" * (1024 * 1024)  # 1 MiB chunk
     disk_reads: list[str] = []
@@ -490,10 +501,20 @@ def test_cache_in_memory_slice_acceleration_eliminates_disk_io(
     async def _run() -> None:
         await cache.put("movie.mkv", 0, chunk_payload)
 
-        # First slice: 128 KiB from offset 0 -> triggers 1 physical chunk read into memory
+        # put() pre-warmed _memory_chunks -> immediate FUSE reads require 0 disk reads
         slice_0 = await cache.get("movie.mkv", 0, 131071)
         assert slice_0 == chunk_payload[:131072]
-        assert len(disk_reads) == 1, "first slice must read full chunk from disk"
+        assert len(disk_reads) == 0
+
+        # Simulate RAM cache cold state (e.g. LRU RAM eviction or restart)
+        with cache._thread_lock:
+            cache._memory_chunks.clear()
+            cache._memory_chunks_bytes = 0
+
+        # First cold slice: triggers 1 physical chunk read into memory
+        slice_cold = await cache.get("movie.mkv", 0, 131071)
+        assert slice_cold == chunk_payload[:131072]
+        assert len(disk_reads) == 1, "first cold slice must read full chunk from disk"
 
         # Second slice: 128 KiB from offset 131072 -> served directly from in-memory chunk
         slice_1 = await cache.get("movie.mkv", 131072, 262143)
@@ -546,5 +567,120 @@ def test_cache_memory_chunks_lru_eviction(tmp_path: Path) -> None:
         got_p1 = await cache.get("movie.mkv", 0, 99)
         assert got_p1 == p1
         assert k1 in cache._memory_chunks
+
+    trio.run(_run)
+
+
+def test_cache_lru_eviction_shortfall_sets_failure_and_refuses_prefetch(
+    tmp_path: Path,
+) -> None:
+    """When candidates are exhausted before target deficit is cleared, eviction must fail and refuse prefetch."""
+    from program.services.streaming.cache import CachePutResult
+
+    # Set hard cap to 200 bytes
+    cache = _make_cache(tmp_path, max_size_bytes=200)
+
+    async def _run() -> None:
+        p1 = b"A" * 120
+        p2 = b"B" * 50
+        p3 = b"C" * 80
+
+        # Put p1 (120 bytes) and protect it with an active playback lease
+        await cache.put("movie.mkv", 0, p1, stream_id="active_stream_1")
+        # Put p2 (50 bytes) unprotected
+        await cache.put("movie.mkv", 120, p2)
+
+        # Cache currently has 170 bytes.
+        # Now attempt to put p3 (80 bytes) as prefetch.
+        # Projected size = 170 + 80 = 250 > 200 hard cap. Target = at least 50 bytes.
+        # Only p2 (50 bytes) can be evicted. After evicting p2, projected is still 200 (hard cap)
+        # or watermark target leaves a remaining deficit.
+        # Evicting p2 alone frees 50 bytes. If target requires more (to reach low watermark),
+        # candidates are exhausted while target remains > 0.
+        res = await cache.put(
+            "movie.mkv",
+            170,
+            p3,
+            admission="prefetch",
+        )
+        assert res is CachePutResult.STORED_WARM
+
+        # Prefetch eviction shortfall must be recorded and 120-byte leased entry kept
+        assert cache.eviction_refusals >= 1
+        assert cache.has("movie.mkv", 0, 119)
+
+    trio.run(_run)
+
+
+def test_cache_lru_eviction_shortfall_refuses_overflow_prefetch_and_skips_zero_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Shortfall refuses physical overflow past max_size_bytes; zero-target _evict_lru avoids scanning _index."""
+    from program.services.streaming.cache import CachePutResult
+
+    cache = _make_cache(tmp_path, max_size_bytes=200)
+
+    async def _run() -> None:
+        p1 = b"A" * 120
+        p2 = b"B" * 50
+        p3_overflow = b"C" * 81  # 120 + 81 = 201 > 200 hard cap
+
+        await cache.put("movie.mkv", 0, p1, stream_id="active_stream_1")
+        await cache.put("movie.mkv", 120, p2)
+
+        # Verify zero-target _evict_lru returns True without scanning protected status.
+        probe_calls = 0
+        orig_protected = cache._is_entry_protected
+
+        def tracking_protected(key, entry):
+            nonlocal probe_calls
+            probe_calls += 1
+            return orig_protected(key, entry)
+
+        monkeypatch.setattr(cache, "_is_entry_protected", tracking_protected)
+        assert await cache._evict_lru(0) is True
+        assert probe_calls == 0
+
+        res = await cache.put(
+            "movie.mkv",
+            170,
+            p3_overflow,
+            admission="prefetch",
+        )
+        assert res is CachePutResult.REFUSED_PHYSICAL_PRESSURE
+        assert cache.eviction_refusals >= 1
+        assert cache.has("movie.mkv", 0, 119)
+        assert not cache.has("movie.mkv", 170, 250)
+
+    trio.run(_run)
+
+
+def test_cache_put_prewarms_in_memory_chunk_and_combines_disk_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """put() writes payload and metadata in one thread hop and pre-warms _memory_chunks."""
+    cache = _make_cache(tmp_path)
+    payload = b"P" * (256 * 1024)
+    thread_calls: list[str] = []
+    real_to_thread = trio.to_thread.run_sync
+
+    async def tracking_to_thread(fn, *args, **kwargs):
+        thread_calls.append(getattr(fn, "__name__", str(fn)))
+        return await real_to_thread(fn, *args, **kwargs)
+
+    monkeypatch.setattr(trio.to_thread, "run_sync", tracking_to_thread)
+
+    async def _run() -> None:
+        await cache.put("movie.mkv", 0, payload)
+        assert thread_calls.count("_write_chunk_and_metadata") == 1
+        assert "_write_metadata" not in thread_calls
+
+        k = cache._key("movie.mkv", 0)
+        assert k in cache._memory_chunks
+
+        thread_calls.clear()
+        got = await cache.get("movie.mkv", 0, len(payload) - 1)
+        assert got == payload
+        assert thread_calls == []
 
     trio.run(_run)

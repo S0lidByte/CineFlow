@@ -379,6 +379,60 @@ def fail_operation(
     return session.get(OperationLedger, operation_id)
 
 
+def reschedule_operation(
+    session: Session,
+    operation_id: str,
+    worker_id: str,
+    claim_token: str,
+    *,
+    next_poll_at: datetime,
+    reason: str | None = None,
+    reset_attempts: bool = False,
+) -> OperationLedger | None:
+    """
+    Re-queue an active fenced operation back to pending without marking failure.
+
+    Used by long-running monitoring handlers (e.g. active Real-Debrid transfer polling)
+    whose external work is still in progress rather than completed or failed.
+    """
+    now = datetime.now(UTC)
+    redacted_reason = redact_text(reason) if reason else None
+    values: dict[str, Any] = {
+        "status": "pending",
+        "scheduled_at": next_poll_at,
+        "lease_expires_at": None,
+        "worker_id": None,
+        "claim_token": None,
+        "error_classification": None,
+        "error_message": redacted_reason,
+        "updated_at": now,
+    }
+    if reset_attempts:
+        values["attempt_count"] = 0
+
+    update_stmt = (
+        sqlalchemy.update(OperationLedger)
+        .where(
+            OperationLedger.id == operation_id,
+            OperationLedger.status == "processing",
+            OperationLedger.claim_token == claim_token,
+            OperationLedger.worker_id == worker_id,
+        )
+        .values(**values)
+        .execution_options(synchronize_session=False)
+    )
+    res = cast(CursorResult[Any], session.execute(update_stmt))
+    if not res.rowcount or res.rowcount == 0:
+        return None
+
+    cached = session.get(OperationLedger, operation_id)
+    if cached is not None:
+        session.expire(cached)
+
+    session.flush()
+    return session.get(OperationLedger, operation_id)
+
+
 def renew_lease(
     session: Session,
     operation_id: str,

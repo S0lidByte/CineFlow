@@ -10,7 +10,7 @@ from requests import RequestException
 from program.apis.trakt_api import TraktAPI, Watchlist
 from program.core.runner import MediaItemGenerator, Runner, RunnerResult
 from program.db.db_functions import item_exists_by_any_id
-from program.media.item import MediaItem
+from program.media.item import MediaItem, Movie, Show
 from program.settings import settings_manager
 from program.settings.models import TraktModel
 from program.utils.url_sanitizer import sanitize_url_for_logs
@@ -78,88 +78,186 @@ class TraktContent(Runner[TraktModel]):
 
         return False
 
+    @staticmethod
+    def _coerce_id_str(value: object) -> str | None:
+        if value is None or isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            return str(value) if value > 0 else None
+        text = str(value).strip()
+        return text if text and text != "None" else None
+
+    def _extract_media_candidates(
+        self,
+        items: Any,
+        *,
+        forced_type: Literal["movie", "show"] | None = None,
+    ) -> list[tuple[Literal["movie", "show"], str | None, str | None, str | None]]:
+        """Extract `(media_type, imdb_id, tmdb_id, tvdb_id)` tuples from Trakt payloads."""
+        candidates: list[
+            tuple[Literal["movie", "show"], str | None, str | None, str | None]
+        ] = []
+        for item in items:
+            if hasattr(item, "show") and item.show and getattr(item.show, "ids", None):
+                ids = item.show.ids
+                imdb_id = getattr(ids, "imdb", None) or None
+                tmdb_id = self._coerce_id_str(getattr(ids, "tmdb", None))
+                tvdb_id = self._coerce_id_str(getattr(ids, "tvdb", None))
+                if tvdb_id or tmdb_id or imdb_id:
+                    candidates.append(("show", imdb_id, tmdb_id, tvdb_id))
+            elif (
+                hasattr(item, "movie")
+                and item.movie
+                and getattr(item.movie, "ids", None)
+            ):
+                ids = item.movie.ids
+                imdb_id = getattr(ids, "imdb", None) or None
+                tmdb_id = self._coerce_id_str(getattr(ids, "tmdb", None))
+                if tmdb_id or imdb_id:
+                    candidates.append(("movie", imdb_id, tmdb_id, None))
+            elif hasattr(item, "ids") and item.ids:
+                ids = item.ids
+                imdb_id = getattr(ids, "imdb", None) or None
+                tmdb_id = self._coerce_id_str(getattr(ids, "tmdb", None))
+                tvdb_id = self._coerce_id_str(getattr(ids, "tvdb", None))
+                if forced_type == "movie":
+                    if tmdb_id or imdb_id:
+                        candidates.append(("movie", imdb_id, tmdb_id, None))
+                elif forced_type == "show" or tvdb_id is not None:
+                    if tvdb_id or tmdb_id or imdb_id:
+                        candidates.append(("show", imdb_id, tmdb_id, tvdb_id))
+                elif tmdb_id or imdb_id:
+                    candidates.append(("movie", imdb_id, tmdb_id, None))
+        return candidates
+
     def run(self, item: MediaItem) -> MediaItemGenerator:
-        """Fetch media from Trakt and yield Movie, Show, or MediaItem instances."""
+        """Fetch media from Trakt and yield Movie or Show instances."""
+        candidates: list[
+            tuple[Literal["movie", "show"], str | None, str | None, str | None]
+        ] = []
 
-        watchlist_ids = (
-            self._get_watchlist(self.settings.watchlist)
-            if self.settings.watchlist
-            else []
-        )
+        if self.settings.watchlist:
+            for user in self.settings.watchlist:
+                candidates.extend(
+                    self._extract_media_candidates(self.api.get_watchlist_items(user))
+                )
 
-        collection_ids = (
-            self._get_collection(self.settings.collection)
-            if self.settings.collection
-            else []
-        )
+        if self.settings.collection:
+            for user in self.settings.collection:
+                candidates.extend(
+                    self._extract_media_candidates(
+                        self.api.get_collection_items(user, "movies"),
+                        forced_type="movie",
+                    )
+                )
+                candidates.extend(
+                    self._extract_media_candidates(
+                        self.api.get_collection_items(user, "shows"),
+                        forced_type="show",
+                    )
+                )
 
-        user_list_ids = (
-            self._get_list(self.settings.user_lists) if self.settings.user_lists else []
-        )
+        if self.settings.user_lists and any(self.settings.user_lists):
+            for url in self.settings.user_lists:
+                user, list_name = self.api.extract_user_list_from_url(url)
+                if not user or not list_name:
+                    logger.error(f"Invalid list URL: {sanitize_url_for_logs(url)}")
+                    continue
+                candidates.extend(
+                    self._extract_media_candidates(
+                        self.api.get_user_list(user, list_name)
+                    )
+                )
 
-        # Check if it's the first run or if a day has passed since the last update
         current_time = datetime.now()
-
         if self.last_update is None or (current_time - self.last_update) > timedelta(
             days=1
         ):
-            trending_ids = (
-                self._get_trending_items() if self.settings.fetch_trending else []
-            )
+            if self.settings.fetch_trending:
+                trending_movies = self.api.get_trending_movies(
+                    self.settings.trending_count
+                )[: self.settings.trending_count]
+                trending_shows = self.api.get_trending_shows(
+                    self.settings.trending_count
+                )[: self.settings.trending_count]
+                candidates.extend(
+                    self._extract_media_candidates(trending_movies, forced_type="movie")
+                )
+                candidates.extend(
+                    self._extract_media_candidates(trending_shows, forced_type="show")
+                )
 
-            popular_ids = (
-                self._get_popular_items() if self.settings.fetch_popular else []
-            )
+            if self.settings.fetch_popular:
+                popular_movies = self.api.get_popular_movies(
+                    self.settings.popular_count
+                )[: self.settings.popular_count]
+                popular_shows = self.api.get_popular_shows(self.settings.popular_count)[
+                    : self.settings.popular_count
+                ]
+                candidates.extend(
+                    self._extract_media_candidates(popular_movies, forced_type="movie")
+                )
+                candidates.extend(
+                    self._extract_media_candidates(popular_shows, forced_type="show")
+                )
 
-            most_watched_ids = (
-                self._get_most_watched_items()
-                if self.settings.fetch_most_watched
-                else []
-            )
+            if self.settings.fetch_most_watched:
+                most_played_movies = self.api.get_most_played_movies(
+                    self.settings.most_watched_period,
+                    self.settings.most_watched_count,
+                )[: self.settings.most_watched_count]
+                most_played_shows = self.api.get_most_played_shows(
+                    self.settings.most_watched_period,
+                    self.settings.most_watched_count,
+                )[: self.settings.most_watched_count]
+                candidates.extend(
+                    self._extract_media_candidates(
+                        most_played_movies, forced_type="movie"
+                    )
+                )
+                candidates.extend(
+                    self._extract_media_candidates(
+                        most_played_shows, forced_type="show"
+                    )
+                )
 
             self.last_update = current_time
-
             logger.log("TRAKT", "Updated trending, popular, and most watched items.")
         else:
-            trending_ids = []
-            popular_ids = []
-            most_watched_ids = []
             logger.log(
                 "TRAKT",
                 "Skipped updating trending, popular, and most watched items (last update was less than a day ago).",
             )
 
-        # Combine all IDs and types into a set to avoid duplicates
-        all_ids = set(
-            watchlist_ids
-            + collection_ids
-            + user_list_ids
-            + trending_ids
-            + popular_ids
-            + most_watched_ids
-        )
-
         items_to_yield = list[MediaItem]()
+        seen_keys: set[tuple[str, str | None, str | None, str | None]] = set()
 
-        for _id, _type in all_ids:
-            if _type == "movie" and not item_exists_by_any_id(tmdb_id=str(_id)):
-                items_to_yield.append(
-                    MediaItem(
-                        {
-                            "tmdb_id": _id,
-                            "requested_by": self.key,
-                        }
-                    )
-                )
-            elif _type == "show" and not item_exists_by_any_id(tvdb_id=str(_id)):
-                items_to_yield.append(
-                    MediaItem(
-                        {
-                            "tvdb_id": _id,
-                            "requested_by": self.key,
-                        }
-                    )
-                )
+        for media_type, imdb_id, tmdb_id, tvdb_id in candidates:
+            dedup_key = (media_type, imdb_id, tmdb_id, tvdb_id)
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+
+            if item_exists_by_any_id(
+                imdb_id=imdb_id,
+                tvdb_id=tvdb_id,
+                tmdb_id=tmdb_id,
+                item_type=media_type,
+            ):
+                continue
+
+            payload: dict[str, str] = {"requested_by": self.key}
+            if imdb_id:
+                payload["imdb_id"] = imdb_id
+            if tmdb_id:
+                payload["tmdb_id"] = tmdb_id
+            if tvdb_id and media_type == "show":
+                payload["tvdb_id"] = tvdb_id
+
+            if media_type == "movie":
+                items_to_yield.append(Movie(payload))
+            else:
+                items_to_yield.append(Show(payload))
 
         if not items_to_yield:
             return

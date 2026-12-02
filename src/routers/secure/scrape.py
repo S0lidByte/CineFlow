@@ -2,6 +2,7 @@ import asyncio
 import json
 import math
 from datetime import datetime, timedelta
+from threading import RLock
 from typing import Annotated, Any, Literal, TypeAlias, cast
 from uuid import uuid4
 
@@ -178,6 +179,7 @@ class ScrapingSession:
         magnet: str | None = None,
         min_filesize_override: int | None = None,
         max_filesize_override: int | None = None,
+        is_queued_uncached: bool = False,
     ):
         self.id = id
         self.item_id = item_id
@@ -188,6 +190,7 @@ class ScrapingSession:
         self.magnet = magnet
         self.min_filesize_override = min_filesize_override
         self.max_filesize_override = max_filesize_override
+        self.is_queued_uncached = is_queued_uncached
         self.torrent_id: int | str | None = None
         self.torrent_info: TorrentInfo | None = None
         self.containers: TorrentContainer | None = None
@@ -201,6 +204,7 @@ class ScrapingSessionManager:
     def __init__(self):
         self.sessions = dict[str, ScrapingSession]()
         self.downloader: Downloader | None = None
+        self._lock = RLock()
 
     def set_downloader(self, downloader: Downloader):
         """Set the downloader for the session manager"""
@@ -217,6 +221,8 @@ class ScrapingSessionManager:
         min_filesize_override: int | None = None,
         max_filesize_override: int | None = None,
         downloader_service: str | None = None,
+        is_queued_uncached: bool = False,
+        register: bool = True,
     ) -> ScrapingSession:
         """Create a new scraping session"""
         session_id = str(uuid4())
@@ -230,9 +236,12 @@ class ScrapingSessionManager:
             magnet,
             min_filesize_override,
             max_filesize_override,
+            is_queued_uncached=is_queued_uncached,
         )
         session.downloader_service = downloader_service
-        self.sessions[session_id] = session
+        if register:
+            with self._lock:
+                self.sessions[session_id] = session
         return session
 
     @staticmethod
@@ -253,13 +262,16 @@ class ScrapingSessionManager:
     def get_session(self, session_id: str) -> ScrapingSession | None:
         """Get a scraping session by ID"""
 
-        session = self.sessions.get(session_id)
+        with self._lock:
+            session = self.sessions.get(session_id)
 
-        if not session:
-            return None
+            if not session:
+                return None
 
-        if datetime.now() > session.expires_at:
-            self.abort_session(session_id)
+            is_expired = datetime.now() > session.expires_at
+
+        if is_expired:
+            self.expire_session(session_id)
             return None
 
         return session
@@ -278,29 +290,53 @@ class ScrapingSessionManager:
 
         return session
 
+    def _delete_session_torrent(self, session: ScrapingSession, reason: str) -> None:
+        """Delete remote torrent for an interactive session unless handed off to cloud queuing."""
+
+        if not session.torrent_id or session.is_queued_uncached or not self.downloader:
+            return
+
+        service = self.get_session_service(self.downloader, session.downloader_service)
+        if not service:
+            return
+
+        try:
+            service.delete_torrent(session.torrent_id)
+            logger.debug(f"Deleted torrent for {reason} session {session.id}")
+        except Exception as e:
+            logger.error(
+                f"Failed to delete torrent for {reason} session {session.id}: {e}"
+            )
+
+    def expire_session(self, session_id: str) -> None:
+        """Expire a scraping session without deleting handed-off queued cloud transfers."""
+
+        with self._lock:
+            session = self.sessions.pop(session_id, None)
+
+        if not session:
+            return
+
+        if session.is_queued_uncached:
+            logger.debug(
+                f"Expired queued uncached session {session_id} for item {session.item_id}; preserving remote transfer {session.torrent_id}"
+            )
+            return
+
+        self._delete_session_torrent(session, "expired")
+        logger.debug(f"Expired session {session_id} for item {session.item_id}")
+
     def abort_session(self, session_id: str):
         """Abort a scraping session"""
 
-        session = self.sessions.pop(session_id, None)
+        with self._lock:
+            session = self.sessions.pop(session_id, None)
 
-        if (
-            session
-            and session.torrent_id
-            and self.downloader
-            and (
-                service := self.get_session_service(
-                    self.downloader, session.downloader_service
-                )
-            )
-        ):
-            try:
-                service.delete_torrent(session.torrent_id)
-                logger.debug(f"Deleted torrent for aborted session {session_id}")
-            except Exception as e:
-                logger.error(f"Failed to delete torrent for session {session_id}: {e}")
+        if not session:
+            return
 
-        if session:
-            logger.debug(f"Aborted session {session_id} for item {session.item_id}")
+        self._delete_session_torrent(session, "aborted")
+        logger.debug(f"Aborted session {session_id} for item {session.item_id}")
 
     def complete_session(self, session_id: str):
         """Complete a scraping session"""
@@ -310,19 +346,21 @@ class ScrapingSessionManager:
             return
 
         logger.debug(f"Completing session {session_id} for item {session.item_id}")
-        self.sessions.pop(session_id)
+        with self._lock:
+            self.sessions.pop(session_id, None)
 
     def cleanup_expired(self, background_tasks: BackgroundTasks):
         """Cleanup expired scraping sessions"""
 
         current_time = datetime.now()
-        expired = [
-            session_id
-            for session_id, session in self.sessions.items()
-            if current_time > session.expires_at
-        ]
+        with self._lock:
+            expired = [
+                session_id
+                for session_id, session in list(self.sessions.items())
+                if current_time > session.expires_at
+            ]
         for session_id in expired:
-            background_tasks.add_task(self.abort_session, session_id)
+            background_tasks.add_task(self.expire_session, session_id)
 
 
 scraping_session_manager = ScrapingSessionManager()
@@ -639,7 +677,11 @@ def resolve_media_item(
     if not item and (tmdb_id or tvdb_id or imdb_id):
         try:
             item = db_functions.get_item_by_external_id(
-                imdb_id=imdb_id, tvdb_id=tvdb_id, tmdb_id=tmdb_id, session=session
+                imdb_id=imdb_id,
+                tvdb_id=tvdb_id,
+                tmdb_id=tmdb_id,
+                session=session,
+                media_type=media_type,
             )
         except ValueError:
             pass
@@ -918,15 +960,25 @@ def scrape_item(
         item = resolve_media_item(
             session, item_id, tmdb_id, tvdb_id, imdb_id, target_media_type
         )
-        assert item
+        if not item:
+            raise HTTPException(status_code=404, detail="Item not found")
+
+        existing_streams = list(item.streams)
+        blacklisted_streams = list(item.blacklisted_streams)
         apply_custom_params(item)
         overrides = build_scrape_overrides(for_anime=item_uses_anime_ranking(item))
+
+        # Detach item from session before scraper threads inspect/filter it
+        try:
+            session.expunge(item)
+        except InvalidRequestError:
+            pass
 
         with settings_manager.override(**overrides):
             funnel = ScrapeFunnelStats()
             streams = scraper.scrape(item, manual=True, funnel=funnel)
             funnel.classify_ranked_against_item(
-                streams, item.streams, item.blacklisted_streams
+                streams, existing_streams, blacklisted_streams
             )
             funnel_summary = funnel.to_summary(
                 item_id=getattr(item, "id", None),
@@ -1131,18 +1183,14 @@ async def start_manual_session(
                     )
 
                 # Requirement 5: Prevent submission when Real-Debrid service is in cooldown or circuit breaker
-                cooldowns: Any = getattr(
-                    downloader, "_service_cooldowns", None
-                )  # pyright: ignore[reportPrivateUsage]
+                cooldowns_attr = "_service_cooldowns"
+                cooldowns: Any = getattr(downloader, cooldowns_attr, None)
                 if isinstance(cooldowns, dict):
                     cd = cast(datetime | None, cooldowns.get(rd_service.key))
-                    if cd and cd > datetime.now():
-                        retry_seconds: float = (
-                            cd - datetime.now()
-                        ).total_seconds()  # pyright: ignore[reportUnknownVariableType]
-                        retry_int = int(
-                            math.ceil(retry_seconds)
-                        )  # pyright: ignore[reportUnknownArgumentType]
+                    now = datetime.now()
+                    if cd and cd > now:
+                        retry_seconds = float((cd - now).total_seconds())
+                        retry_int = int(math.ceil(retry_seconds))
                         headers: dict[str, str] = {"Retry-After": str(retry_int)}
                         raise HTTPException(
                             status_code=503,
@@ -1225,6 +1273,9 @@ async def start_manual_session(
                             detail=f"Failed to retrieve torrent info from Real-Debrid for transfer {tid}: {exc}",
                         ) from exc
 
+                # Uncached transfers are handed off to rd_transfers_service / OperationLedger;
+                # register the session for explicit abort/action contract clarity while exempting
+                # 5-minute TTL expiry cleanup from deleting the active remote transfer.
                 session_obj = scraping_session_manager.create_session(
                     item.id,
                     info_hash,
@@ -1233,6 +1284,7 @@ async def start_manual_session(
                     tmdb_id=tmdb_id,
                     tvdb_id=tvdb_id,
                     downloader_service=rd_service.key,
+                    is_queued_uncached=True,
                 )
                 scraping_session_manager.update_session(
                     session_id=session_obj.id,
@@ -1394,11 +1446,36 @@ async def session_action(
     if not scraping_session:
         raise HTTPException(status_code=404, detail="Session not found or expired")
 
+    if scraping_session.is_queued_uncached:
+        if request.action == "abort":
+            if scraping_session.torrent_id:
+                from program.services.downloaders.realdebrid_transfers import (
+                    rd_transfers_service,
+                )
+
+                await asyncio.to_thread(
+                    rd_transfers_service.cancel_transfer,
+                    str(scraping_session.torrent_id),
+                )
+            scraping_session_manager.abort_session(session_id)
+            return MessageResponse(
+                message=f"Cancelled queued transfer session {session_id}"
+            )
+
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Queued uncached transfers are monitored automatically and do not "
+                "accept manual file selection actions."
+            ),
+        )
+
     # === SELECT FILES ===
     if request.action == "select_files":
-        if not request.files:
+        if not request.files or not request.files.root:
             raise HTTPException(
-                status_code=400, detail="files required for select_files action"
+                status_code=400,
+                detail="At least one file must be selected for select_files action",
             )
 
         if services := di[Program].services:
@@ -1422,15 +1499,37 @@ async def session_action(
                 detail="Could not resolve downloader service for session",
             )
 
-        download_type: Literal["cached", "uncached"] = "uncached"
-        if (
-            scraping_session.containers
-            and request.files.model_dump() in scraping_session.containers
-        ):
-            download_type = "cached"
+        requires_numeric_ids = getattr(session_service, "key", None) != "alldebrid"
+        file_ids: list[int] = []
+        for fid, debrid_file in request.files.root.items():
+            if fid.isascii() and fid.isdigit():
+                parsed_id = int(fid)
+                if debrid_file.file_id is not None and debrid_file.file_id != parsed_id:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Mismatched file ID {debrid_file.file_id} for key {fid!r}",
+                    )
+                file_ids.append(parsed_id)
+            elif requires_numeric_ids or debrid_file.file_id is not None:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Invalid file ID key {fid!r} for select_files action",
+                )
+
+        if scraping_session.containers and not requires_numeric_ids:
+            is_cached = scraping_session.containers.contains_files(
+                request.files.root.values()
+            )
+        elif scraping_session.containers:
+            is_cached = scraping_session.containers.contains_file_ids(file_ids)
+        else:
+            is_cached = False
+
+        download_type: Literal["cached", "uncached"] = (
+            "cached" if is_cached else "uncached"
+        )
 
         try:
-            file_ids = [int(fid) for fid in request.files.root.keys() if fid.isdigit()]
             session_service.select_files(scraping_session.torrent_id, file_ids)
             scraping_session.selected_files = request.files.model_dump()
         except Exception as e:
@@ -1479,21 +1578,31 @@ async def session_action(
             # Ensure attached to session
             item = session.merge(item)
 
-            # Extract selected file IDs and active seasons from payload
+            # Extract selected file IDs, filenames, overrides, and active seasons from payload
             file_ids = list[int]()
+            selected_filenames = set[str]()
+            file_overrides: dict[tuple[int | None, str], list[tuple[int, int]]] = {}
             active_seasons = set[int]()
 
             if isinstance(data, DebridFile):
-                if data.file_id:
+                if data.file_id is not None:
                     file_ids.append(data.file_id)
+                if data.filename:
+                    selected_filenames.add(data.filename)
             else:
-                # Extract file IDs and Season numbers
+                # Extract file IDs, overrides, and Season numbers
                 root_data = data.root
                 for season_num, episodes in root_data.items():
                     active_seasons.add(season_num)
-                    for ep_data in episodes.values():
-                        if ep_data.file_id:
+                    for episode_num, ep_data in episodes.items():
+                        if ep_data.file_id is not None:
                             file_ids.append(ep_data.file_id)
+                        if ep_data.filename:
+                            selected_filenames.add(ep_data.filename)
+                            key = (ep_data.file_id, ep_data.filename)
+                            file_overrides.setdefault(key, []).append(
+                                (season_num, episode_num)
+                            )
 
             # Construct synthetic Stream object for the downloader
             # We use RTN to parse the release title to satisfy Stream requirements
@@ -1528,6 +1637,8 @@ async def session_action(
                 stream=stream,
                 service=session_service,  # Use service selected in session
                 file_ids=file_ids,
+                selected_filenames=selected_filenames,
+                file_overrides=file_overrides or None,
             )
 
             if not success:
@@ -1762,25 +1873,32 @@ async def auto_scrape(
                     assert riven.services and riven.services.indexer
                     tvdb_indexer = riven.services.indexer.tvdb_indexer
 
-                    # Track which seasons exist before sync
+                    # Track existing seasons and detach item before worker thread mutation
                     existing_season_numbers_before = {s.number for s in item.seasons}
+                    for s_obj in item.seasons:
+                        _ = list(s_obj.episodes)
+                    try:
+                        session.expunge(item)
+                    except InvalidRequestError:
+                        pass
 
-                    # Run the metadata update synchronously (TVDB API calls are fast ~1s)
-                    # Use no_autoflush to prevent premature flush of transient objects
-                    with session.no_autoflush:
-                        success = await asyncio.to_thread(
-                            tvdb_indexer._update_show_metadata,  # type: ignore[reportPrivateUsage]
-                            item,
-                        )
+                    success = await asyncio.to_thread(
+                        tvdb_indexer._update_show_metadata,  # type: ignore[reportPrivateUsage]
+                        item,
+                    )
 
                     if success:
-                        # Explicitly add any new seasons and their episodes to the session
-                        # because SQLAlchemy cascade may not reliably add transient children
-                        for season_obj in item.seasons:
-                            if season_obj.number not in existing_season_numbers_before:
-                                session.add(season_obj)
-                                for ep in season_obj.episodes:
-                                    session.add(ep)
+                        # Add newly discovered transient seasons/episodes before merging scalar changes
+                        with session.no_autoflush:
+                            for season_obj in item.seasons:
+                                if (
+                                    season_obj.number
+                                    not in existing_season_numbers_before
+                                ):
+                                    session.add(season_obj)
+                                    for ep in season_obj.episodes:
+                                        session.add(ep)
+                            session.merge(item)
 
                         session.commit()
                         logger.info(f"On-demand sync completed for {item.log_string}")

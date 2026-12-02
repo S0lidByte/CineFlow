@@ -32,15 +32,13 @@ class IndexerService(BaseIndexer):
     ) -> MediaItemGenerator:
         """Run the appropriate indexer based on item type."""
 
-        if isinstance(item, Movie) or (item.tmdb_id and not item.tvdb_id):
+        if isinstance(item, Movie):
             yield from self.tmdb_indexer.run(
                 item=item,
                 log_msg=log_msg,
             )
             return
-        elif isinstance(item, (Show, Season, Episode)) or (
-            item.tvdb_id and not item.tmdb_id
-        ):
+        elif isinstance(item, (Show, Season, Episode)) or item.tvdb_id:
             yield from self.tvdb_indexer.run(
                 item=item,
                 log_msg=log_msg,
@@ -57,7 +55,7 @@ class IndexerService(BaseIndexer):
             if not indexed_item:
                 show_result = self.tvdb_indexer.run(
                     item=item,
-                    log_msg=False,
+                    log_msg=log_msg,
                 )
                 indexed_item = next(show_result, None)
 

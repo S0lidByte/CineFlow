@@ -1,12 +1,14 @@
 """Mdblist content module"""
 
+import math
+
 from kink import di
 from loguru import logger
 
 from program.apis.mdblist_api import MdblistAPI
 from program.core.runner import MediaItemGenerator, Runner, RunnerResult
 from program.db.db_functions import item_exists_by_any_id
-from program.media.item import MediaItem
+from program.media.item import MediaItem, Movie, Show
 from program.settings import settings_manager
 from program.settings.models import MdblistModel
 
@@ -51,7 +53,23 @@ class Mdblist(Runner[MdblistModel]):
     def run(self, item: MediaItem) -> MediaItemGenerator:
         """Fetch media from mdblist and add them to media_items attribute"""
 
+        def _coerce_id(val: object) -> str | None:
+            if val is None or isinstance(val, bool):
+                return None
+            if isinstance(val, int):
+                return str(val) if val > 0 else None
+            if isinstance(val, float):
+                if math.isfinite(val) and val > 0 and val.is_integer():
+                    return str(int(val))
+                return None
+            if isinstance(val, str):
+                text = val.strip()
+                if text.isdigit() and int(text) > 0:
+                    return str(int(text))
+            return None
+
         items_to_yield = list[MediaItem]()
+        seen_keys: set[tuple[str, str | None, str | None, str | None]] = set()
 
         try:
             for list_id in self.settings.lists:
@@ -63,38 +81,55 @@ class Mdblist(Runner[MdblistModel]):
                 else:
                     list_items = self.api.list_items_by_url(list_id)
 
-                assert list_items
+                if not list_items:
+                    continue
 
                 for list_item in list_items:
-                    if list_item.mediatype == "movie" and not list_item.id:
-                        continue
+                    mediatype = getattr(list_item, "mediatype", None)
+                    imdb_id = getattr(list_item, "imdb_id", None) or None
+                    tmdb_id = _coerce_id(getattr(list_item, "id", None))
+                    tvdb_id = _coerce_id(getattr(list_item, "tvdb_id", None))
 
-                    if list_item.mediatype == "show" and not list_item.tvdb_id:
-                        continue
+                    if mediatype == "movie":
+                        if not (tmdb_id or imdb_id):
+                            continue
+                        dedup_key = ("movie", imdb_id, tmdb_id, None)
+                        if dedup_key in seen_keys:
+                            continue
+                        seen_keys.add(dedup_key)
+                        if item_exists_by_any_id(
+                            imdb_id=imdb_id, tmdb_id=tmdb_id, item_type="movie"
+                        ):
+                            continue
+                        payload: dict[str, str] = {"requested_by": self.key}
+                        if tmdb_id:
+                            payload["tmdb_id"] = tmdb_id
+                        if imdb_id:
+                            payload["imdb_id"] = imdb_id
+                        items_to_yield.append(Movie(payload))
 
-                    if list_item.mediatype == "movie" and not item_exists_by_any_id(
-                        imdb_id=list_item.imdb_id, tmdb_id=str(list_item.id)
-                    ):
-                        items_to_yield.append(
-                            MediaItem(
-                                {
-                                    "tmdb_id": list_item.id,
-                                    "requested_by": self.key,
-                                }
-                            )
-                        )
-
-                    elif list_item.mediatype == "show" and not item_exists_by_any_id(
-                        imdb_id=list_item.imdb_id, tvdb_id=str(list_item.tvdb_id)
-                    ):
-                        items_to_yield.append(
-                            MediaItem(
-                                {
-                                    "tvdb_id": list_item.tvdb_id,
-                                    "requested_by": self.key,
-                                }
-                            )
-                        )
+                    elif mediatype == "show":
+                        if not (tvdb_id or tmdb_id or imdb_id):
+                            continue
+                        dedup_key = ("show", imdb_id, tmdb_id, tvdb_id)
+                        if dedup_key in seen_keys:
+                            continue
+                        seen_keys.add(dedup_key)
+                        if item_exists_by_any_id(
+                            imdb_id=imdb_id,
+                            tvdb_id=tvdb_id,
+                            tmdb_id=tmdb_id,
+                            item_type="show",
+                        ):
+                            continue
+                        payload = {"requested_by": self.key}
+                        if tvdb_id:
+                            payload["tvdb_id"] = tvdb_id
+                        if tmdb_id:
+                            payload["tmdb_id"] = tmdb_id
+                        if imdb_id:
+                            payload["imdb_id"] = imdb_id
+                        items_to_yield.append(Show(payload))
 
         except Exception as e:
             if "rate limit" in str(e).lower() or "429" in str(e):
@@ -109,10 +144,22 @@ class Mdblist(Runner[MdblistModel]):
     def _calculate_request_time(self):
         """Calculate requests per 2 minutes based on mdblist limits"""
 
-        limits = self.api.my_limits()
+        default_daily_requests = 1000
+        try:
+            limits = self.api.my_limits()
+            daily_requests = (
+                limits.api_requests
+                if limits and limits.api_requests and limits.api_requests > 0
+                else None
+            )
+        except Exception as e:
+            logger.warning(f"Failed to fetch Mdblist limits, using default: {e}")
+            daily_requests = None
 
-        assert limits and limits.api_requests
-
-        daily_requests = limits.api_requests
+        if daily_requests is None:
+            logger.warning(
+                "Mdblist limits response did not include api_requests; using safe fallback limit"
+            )
+            daily_requests = default_daily_requests
 
         return daily_requests / 24 / 60 * 2

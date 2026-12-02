@@ -2220,3 +2220,111 @@ def test_attach_transfer_to_tv_episode_mismatch_rejected(api_client, monkeypatch
         "torrent episodes ([5]) do not match episode #3"
         in response.json()["detail"].lower()
     )
+
+
+def test_cancel_older_transfer_preserves_newer_transfer_poll_operation(
+    api_client, monkeypatch
+):
+    """Cancelling an older transfer must not cancel a newer transfer's poll operation or active_stream."""
+    client, session_factory = api_client
+    shared_hash = "e" * 40
+
+    with session_factory() as session:
+        movie = Movie(
+            {
+                "title": "Dual Transfer Movie",
+                "year": 2026,
+                "aired_at": datetime(2026, 1, 1, tzinfo=UTC),
+            }
+        )
+        movie.id = 823
+        movie.last_state = States.Scraped
+        movie.active_stream = ActiveStream(infohash=shared_hash, id="rd-new-2")
+        session.add(movie)
+        session.flush()
+
+        old_op = enqueue_operation(
+            session=session,
+            operation_type="realdebrid.poll_transfer",
+            media_item_id=823,
+            payload={"torrent_id": "rd-old-1", "infohash": shared_hash},
+        )
+        new_op = enqueue_operation(
+            session=session,
+            operation_type="realdebrid.poll_transfer",
+            media_item_id=823,
+            payload={"torrent_id": "rd-new-2", "infohash": shared_hash},
+        )
+        session.commit()
+        old_op_id = old_op.id
+        new_op_id = new_op.id
+
+    mock_rd = MagicMock()
+    mock_rd.initialized = True
+    mock_rd.get_torrent_info.return_value = TorrentInfo(
+        id="rd-old-1",
+        name="Dual.Transfer.Movie.2026.mkv",
+        status="downloading",
+        infohash=shared_hash,
+        bytes=4_000_000_000,
+        created_at=datetime.now(UTC),
+        alternative_filename="Dual.Transfer.Movie.2026.mkv",
+        progress=10.0,
+        files={},
+        links=[],
+    )
+    mock_rd.get_torrents.return_value = [
+        {
+            "id": "rd-old-1",
+            "filename": "Dual.Transfer.Movie.2026.mkv",
+            "hash": shared_hash,
+            "bytes": 4_000_000_000,
+            "progress": 10.0,
+            "status": "downloading",
+            "added": "2026-12-01T12:00:00.000Z",
+        },
+        {
+            "id": "rd-new-2",
+            "filename": "Dual.Transfer.Movie.2026.mkv",
+            "hash": shared_hash,
+            "bytes": 4_000_000_000,
+            "progress": 50.0,
+            "status": "downloading",
+            "added": "2026-12-01T12:05:00.000Z",
+        },
+    ]
+    mock_rd.get_active_count.return_value = {"nb": 2, "limit": 20}
+
+    monkeypatch.setattr(
+        "program.services.downloaders.realdebrid_transfers._get_rd_downloader",
+        lambda: mock_rd,
+    )
+    monkeypatch.setattr(
+        settings_manager.settings.downloaders.real_debrid, "enabled", True
+    )
+    monkeypatch.setattr(
+        settings_manager.settings.downloaders.real_debrid, "api_key", "rd_key"
+    )
+
+    response = client.post(
+        "/api/v1/operations/realdebrid/transfers/rd-old-1/cancel",
+        headers=_signed_bff_headers("platform:admin"),
+    )
+    assert response.status_code == 200, response.text
+    mock_rd.delete_torrent.assert_called_once_with("rd-old-1")
+
+    with session_factory() as session:
+        old_op_db = session.get(OperationLedger, old_op_id)
+        new_op_db = session.get(OperationLedger, new_op_id)
+        assert old_op_db is not None
+        assert old_op_db.status == "failed"
+        assert old_op_db.error_classification == "CANCELLED"
+
+        assert new_op_db is not None
+        assert new_op_db.status == "pending"
+        assert new_op_db.error_classification is None
+
+        movie_db = session.get(Movie, 823)
+        assert movie_db is not None
+        assert movie_db.active_stream is not None
+        assert movie_db.active_stream.id == "rd-new-2"
