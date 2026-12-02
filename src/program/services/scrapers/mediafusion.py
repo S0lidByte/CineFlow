@@ -129,24 +129,7 @@ class Mediafusion(ScraperService[MediafusionConfig]):
         try:
             return self.scrape(item)
         except Exception as e:
-            from requests import HTTPError
-
-            if (
-                isinstance(e, HTTPError)
-                and e.response is not None
-                and e.response.status_code == 429
-            ):
-                from program.utils.exceptions import RateLimitError
-
-                retry_after = e.response.headers.get("Retry-After")
-                raise RateLimitError(
-                    "Mediafusion rate limit exceeded",
-                    retry_after=int(retry_after) if retry_after else None,
-                )
-            if "rate limit" in str(e).lower() or "429" in str(e):
-                from program.utils.exceptions import RateLimitError
-
-                raise RateLimitError("Mediafusion rate limit exceeded")
+            self._reraise_if_rate_limit(e, "Mediafusion")
             if "timeout" in str(e).lower():
                 logger.warning(f"Mediafusion timeout for item: {item.log_string}")
             else:
@@ -173,7 +156,7 @@ class Mediafusion(ScraperService[MediafusionConfig]):
             logger.debug(
                 f"Mediafusion scrape request failed with status code {response.status_code} for {item.log_string}"
             )
-            return {}
+            self._raise_for_http_error(response, "Mediafusion")
 
         data = MediaFusionScrapeResponse.model_validate(response.json())
 
@@ -184,8 +167,10 @@ class Mediafusion(ScraperService[MediafusionConfig]):
         torrents = dict[str, str]()
 
         for stream in data.streams:
-            if "rate-limit exceeded" in stream.name:
-                raise Exception(
+            if "rate-limit exceeded" in stream.name.lower():
+                from program.utils.exceptions import RateLimitError
+
+                raise RateLimitError(
                     f"Mediafusion rate-limit exceeded for item: {item.log_string}"
                 )
 
