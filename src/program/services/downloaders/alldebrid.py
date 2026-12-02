@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 from datetime import datetime, timezone
 from enum import Enum, IntEnum
 from typing import Any, Generic, Literal, TypeVar, cast
@@ -948,12 +949,22 @@ class AllDebridDownloader(DownloaderBase):
             return None, "no files present in the torrent", None
 
         files = list[DebridFile]()
+        file_paths = list[str]()
 
         # Process files recursively from the nested structure
-        self._extract_files_recursive(files_data, item_type, files, infohash)
+        self._extract_files_recursive(
+            files_data, item_type, files, infohash, paths=file_paths
+        )
 
         if not files:
             return None, "no valid files after validation", None
+
+        # Preserve full relative path when basenames collide (e.g., Season 1/01.mkv vs Season 2/01.mkv)
+        # while keeping single non-colliding basenames intact for display and matching compatibility.
+        name_counts = Counter(df.filename for df in files)
+        for df, rel_path in zip(files, file_paths, strict=True):
+            if name_counts[df.filename] > 1 and rel_path:
+                df.filename = rel_path.lstrip("/")
 
         # Return container WITH the TorrentInfo to avoid re-fetching in download phase
         return TorrentContainer(infohash=infohash, files=files), None, info
@@ -978,6 +989,7 @@ class AllDebridDownloader(DownloaderBase):
         files: list[DebridFile],
         infohash: str,
         path_prefix: str = "",
+        paths: list[str] | None = None,
     ) -> None:
         """
         Recursively extract files from AllDebrid's nested file structure.
@@ -1000,6 +1012,7 @@ class AllDebridDownloader(DownloaderBase):
                     files,
                     infohash,
                     path_prefix=sub_prefix,
+                    paths=paths,
                 )
                 continue
 
@@ -1027,6 +1040,8 @@ class AllDebridDownloader(DownloaderBase):
 
                 df.download_url = link
                 files.append(df)
+                if paths is not None:
+                    paths.append(current_path)
             except InvalidDebridFileException:
                 pass
 
