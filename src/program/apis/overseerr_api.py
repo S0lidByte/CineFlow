@@ -119,31 +119,28 @@ class OverseerrAPI:
 
         media_items: list[MediaItem] = []
 
+        def _coerce_id_str(value: float | str | None) -> str | None:
+            if not value:
+                return None
+            if isinstance(value, (int, float)):
+                return str(int(value)) if value > 0 else None
+            text = str(value).strip()
+            return text or None
+
         for item in pending_items:
-            tmdb_id = item.media and item.media.tmdb_id
-            tvdb_id = item.media and item.media.tvdb_id
+            raw_tmdb_id = item.media and item.media.tmdb_id
+            raw_tvdb_id = item.media and item.media.tvdb_id
+            tmdb_id = _coerce_id_str(raw_tmdb_id)
+            tvdb_id = _coerce_id_str(raw_tvdb_id)
 
-            if tvdb_id is not None:
-                media_items.append(
-                    MediaItem(
-                        {
-                            "tvdb_id": tvdb_id,
-                            "requested_by": service_key,
-                        }
-                    )
-                )
+            if tvdb_id is not None or tmdb_id is not None:
+                payload: dict[str, str] = {"requested_by": service_key}
+                if tvdb_id is not None:
+                    payload["tvdb_id"] = tvdb_id
+                if tmdb_id is not None:
+                    payload["tmdb_id"] = tmdb_id
 
-                continue
-
-            if tmdb_id is not None:
-                media_items.append(
-                    MediaItem(
-                        {
-                            "tmdb_id": tmdb_id,
-                            "requested_by": service_key,
-                        }
-                    )
-                )
+                media_items.append(MediaItem(payload))
 
                 continue
 

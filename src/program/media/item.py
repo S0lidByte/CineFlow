@@ -1114,24 +1114,26 @@ class Show(MediaItem):
     ) -> "Episode | None":
         """Get the absolute episode number based on season and episode."""
 
-        if not episode_number or episode_number == 0:
+        if not episode_number or episode_number <= 0:
             return None
 
         if season_number is not None:
             season = next((s for s in self.seasons if s.number == season_number), None)
 
             if season:
-                episode = next(
+                return next(
                     (e for e in season.episodes if e.number == episode_number), None
                 )
 
-                if episode:
-                    return episode
+            return None
 
         episode_count = 0
 
-        for season in self.seasons:
-            for episode in season.episodes:
+        for season in sorted(self.seasons, key=lambda s: s.number):
+            if season.number <= 0:
+                continue
+
+            for episode in sorted(season.episodes, key=lambda e: e.number):
                 episode_count += 1
 
                 if episode_count == episode_number:
