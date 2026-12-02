@@ -108,24 +108,7 @@ class Comet(ScraperService[CometConfig]):
         try:
             return self.scrape(item)
         except Exception as e:
-            from requests import HTTPError
-
-            if (
-                isinstance(e, HTTPError)
-                and e.response is not None
-                and e.response.status_code == 429
-            ):
-                from program.utils.exceptions import RateLimitError
-
-                retry_after = e.response.headers.get("Retry-After")
-                raise RateLimitError(
-                    "Comet rate limit exceeded",
-                    retry_after=int(retry_after) if retry_after else None,
-                )
-            if "rate limit" in str(e).lower() or "429" in str(e):
-                from program.utils.exceptions import RateLimitError
-
-                raise RateLimitError("Comet rate limit exceeded")
+            self._reraise_if_rate_limit(e, "Comet")
             if "timeout" in str(e).lower():
                 logger.warning(f"Comet timeout for item: {item.log_string}")
             else:
@@ -145,8 +128,10 @@ class Comet(ScraperService[CometConfig]):
         response = self.session.get(url, timeout=self.timeout)
 
         if not response.ok:
-            logger.error(f"Comet scrape failed for {item.log_string}")
-            return {}
+            logger.error(
+                f"Comet scrape failed with status {response.status_code} for {item.log_string}"
+            )
+            self._raise_for_http_error(response, "Comet")
 
         data = CometScrapeResponse.model_validate(response.json())
 
