@@ -576,9 +576,20 @@ class Downloader(Runner[None, DownloaderBase]):
                 has_unknown_identity = any(
                     matches is None for matches in identity_results
                 )
-                identity_mismatch = bool(
-                    movie_files and not movie_candidates and not has_unknown_identity
-                )
+                if not movie_files and parsed_files:
+                    non_movie_identities = [
+                        self._file_matches_item_identity(item, data)
+                        for _, data in parsed_files
+                    ]
+                    identity_mismatch = any(
+                        matches is False for matches in non_movie_identities
+                    ) and not any(matches is True for matches in non_movie_identities)
+                else:
+                    identity_mismatch = bool(
+                        movie_files
+                        and not movie_candidates
+                        and not has_unknown_identity
+                    )
                 item_year = getattr(item, "year", None)
 
                 if item_year and movie_candidates:
@@ -624,6 +635,20 @@ class Downloader(Runner[None, DownloaderBase]):
                     and not (data.seasons and data.seasons[0] == 0)
                 ]
 
+            # Resolve parent torrent pack identity once as fallback for titleless pack files (e.g. S01E01.mkv)
+            pack_identity_match: bool | None = None
+            if (
+                isinstance(item, (Show, Season, Episode))
+                and download_result.info
+                and download_result.info.name
+            ):
+                try:
+                    pack_identity_match = self._file_matches_item_identity(
+                        item, parse_filename(download_result.info.name)
+                    )
+                except Exception:
+                    pack_identity_match = None
+
             # Track episodes we've already processed to avoid duplicates
             processed_episode_ids = set[str]()
 
@@ -637,17 +662,19 @@ class Downloader(Runner[None, DownloaderBase]):
                 ):
                     continue
 
-                if not isinstance(item, Movie) and not self._file_matches_item_identity(
-                    item, file_data
-                ):
-                    identity_mismatch = True
-                    logger.debug(
-                        "Skipping debrid file that does not match media identity: "
-                        f"item={item.log_string!r} year={getattr(item, 'year', None)!r} "
-                        f"file={file.filename!r} parsed_title={file_data.parsed_title!r} "
-                        f"parsed_year={file_data.year!r}"
-                    )
-                    continue
+                if not isinstance(item, Movie):
+                    file_match = self._file_matches_item_identity(item, file_data)
+                    if file_match is False or (
+                        file_match is None and pack_identity_match is False
+                    ):
+                        identity_mismatch = True
+                        logger.debug(
+                            "Skipping debrid file that does not match media identity: "
+                            f"item={item.log_string!r} year={getattr(item, 'year', None)!r} "
+                            f"file={file.filename!r} parsed_title={file_data.parsed_title!r} "
+                            f"parsed_year={file_data.year!r}"
+                        )
+                        continue
 
                 if self.match_file_to_item(
                     item,
@@ -677,18 +704,21 @@ class Downloader(Runner[None, DownloaderBase]):
         item: MediaItem, file_data: ParsedData
     ) -> bool | None:
         """Return title identity match, mismatch, or unknown when title metadata is absent."""
-        if file_data.type != "movie" or isinstance(item, (Show, Season, Episode)):
-            return True
-
         parsed_title = getattr(file_data, "parsed_title", None)
         expected_title = getattr(item, "top_title", None) or getattr(item, "title", "")
         if not parsed_title or not expected_title:
             return None
 
-        from program.utils.title_normalizer import normalize_title
+        from program.utils.title_normalizer import (
+            generate_title_alias_variants,
+            normalize_title,
+        )
 
-        parsed_normalized = normalize_title(parsed_title)
+        parsed_normalized = normalize_title(parsed_title, lower=True)
+        parsed_identity = re.sub(r"^(?:the|a|an)\s+", "", parsed_normalized)
+
         expected_names = [expected_title]
+        expected_names.extend(generate_title_alias_variants(expected_title))
         try:
             expected_names.extend(
                 name
@@ -698,12 +728,56 @@ class Downloader(Runner[None, DownloaderBase]):
         except (AttributeError, TypeError):
             pass
 
-        expected_normalized = {normalize_title(name) for name in expected_names if name}
-        parsed_identity = re.sub(r"^(?:the|a|an)\s+", "", parsed_normalized)
-        expected_identities = {
-            re.sub(r"^(?:the|a|an)\s+", "", title) for title in expected_normalized
+        expected_normalized = {
+            normalize_title(name, lower=True) for name in expected_names if name
         }
-        return parsed_identity in expected_identities
+        expected_identities = {
+            re.sub(r"^(?:the|a|an)\s+", "", title)
+            for title in expected_normalized
+            if title
+        }
+        if not parsed_identity or not expected_identities:
+            return None
+
+        if parsed_identity in expected_identities:
+            return True
+
+        # Treat generic container extensions and bare pack/episode markers (e.g.
+        # "mkv", "S01E01", "1x01", "Season 01/01") as unknown title metadata so
+        # multi-file season packs can fall back to the parent torrent name. Leave
+        # numeric movie titles ("1917") and standalone show titles ("1883", "24")
+        # intact so mismatches are still detected.
+        has_tv_numbers = bool(
+            getattr(file_data, "episodes", None) or getattr(file_data, "seasons", None)
+        )
+        if (
+            parsed_normalized
+            in {"mkv", "mp4", "avi", "mov", "wmv", "ts", "m2ts", "sample"}
+            or re.fullmatch(
+                r"(?:season|series|specials|ep|episode)\s*\d+(?:\s+\d+)*",
+                parsed_normalized,
+            )
+            or re.fullmatch(
+                r"(?:s\d+(?:\s*e\d+|\s+\d+)*|(?:e\d+\s*)+|\d+x\d+(?:x\d+)*)",
+                parsed_normalized,
+            )
+            or (
+                isinstance(item, (Show, Season, Episode))
+                and not has_tv_numbers
+                and re.fullmatch(r"\d+(?:\s+\d+)*", parsed_normalized) is not None
+            )
+        ):
+            return None
+
+        if isinstance(item, (Show, Season, Episode)) and any(
+            len(eid.split()) >= 2
+            and len(eid) >= 8
+            and parsed_identity.startswith(f"{eid} ")
+            for eid in expected_identities
+        ):
+            return True
+
+        return False
 
     def match_file_to_item(
         self,
