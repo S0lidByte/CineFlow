@@ -589,7 +589,19 @@ async def get_items(
         query = query.order_by(MediaItem.title.asc(), MediaItem.id.asc())
 
     with db_session() as session:
-        cache_key = hashlib.sha256(str(count_query.whereclause).encode()).hexdigest()
+        count_cache_payload = json.dumps(
+            {
+                "search": search.lower() if search else None,
+                "states": (
+                    sorted({s.value for s in states if isinstance(s, States)})
+                    if states and StatesFilter.All not in states
+                    else None
+                ),
+                "types": sorted({t.value for t in type}) if type else None,
+            },
+            sort_keys=True,
+        )
+        cache_key = hashlib.sha256(count_cache_payload.encode("utf-8")).hexdigest()
 
         if cache_key in _get_items_count_cache:
             total_items = _get_items_count_cache[cache_key]

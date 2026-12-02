@@ -1,9 +1,13 @@
 """TVDB API client"""
 
 import json
+import threading
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
+import httpx
+import requests
 from loguru import logger
 from pydantic import BaseModel
 
@@ -94,10 +98,13 @@ class TVDBApi:
 
     BASE_URL = "https://api4.thetvdb.com/v4"
     TOKEN_FILE = Path(data_dir_path, "tvdb_token.json")
+    _AUTH_FAILURE_COOLDOWN_SECONDS = 5.0
 
     def __init__(self):
         self.api_key = "6be85335-5c4f-4d8d-b945-d3ed0eb8cdce"
-        self.token = None
+        self.token: TVDBToken | None = None
+        self._auth_lock = threading.Lock()
+        self._auth_retry_after = 0.0
         self.last_new_release_check: datetime | None = None
 
         self.session = SmartSession(
@@ -121,11 +128,11 @@ class TVDBApi:
             self.token = self._get_auth_token()
 
             if not self.token:
-                logger.error("Failed to obtain TVDB token, exiting.")
-
-                exit(0)  # noqa: PLR1722
-
-            logger.info("Successfully obtained new TVDB token")
+                logger.warning(
+                    "Failed to obtain TVDB token at startup; will retry lazily on demand"
+                )
+            else:
+                logger.info("Successfully obtained new TVDB token")
 
     def get_series(self, series_id: str) -> SeriesRelease | None:
         """Get TV series details by TVDB ID."""
@@ -267,22 +274,9 @@ class TVDBApi:
                 # Check if token is still valid
                 if token.expires_at > datetime.now():
                     logger.debug("Loaded valid TVDB token from file")
-
                     return token
-                else:
-                    logger.debug("Loaded TVDB token is expired, refreshing")
 
-                    token = self._get_auth_token()
-
-                    if not token:
-                        logger.error("Failed to refresh expired TVDB token")
-                        return None
-
-                    logger.debug("Refreshed TVDB token")
-
-                    self._save_token_to_file(token)
-
-                    return token
+                logger.debug("Loaded TVDB token is expired")
 
             return None
         except Exception as e:
@@ -304,34 +298,70 @@ class TVDBApi:
             logger.error(f"Error saving TVDB token to file: {str(e)}")
 
     def _get_auth_token(self) -> TVDBToken | None:
-        """Get auth token, refreshing if necessary."""
+        """Get auth token, refreshing safely if missing or expired."""
+        lock = getattr(self, "_auth_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._auth_lock = lock
 
-        now = datetime.now()
+        with lock:
+            now = datetime.now()
+            existing = getattr(self, "token", None)
+            if existing and existing.expires_at > now:
+                return existing
 
-        if self.token and self.token.expires_at > now:
-            return self.token
+            monotonic_now = time.monotonic()
+            retry_after = getattr(self, "_auth_retry_after", 0.0)
+            if monotonic_now < retry_after:
+                return None
 
-        payload = {"apikey": self.api_key}
-        response = self.session.post("login", json=payload)
+            try:
+                payload = {"apikey": self.api_key}
+                response = self.session.post("login", json=payload)
 
-        if not response.ok:
-            logger.error(f"Failed to obtain TVDB token: {response.status_code}")
-            return None
+                if not response.ok:
+                    logger.error(f"Failed to obtain TVDB token: {response.status_code}")
+                    self._auth_retry_after = (
+                        time.monotonic() + self._AUTH_FAILURE_COOLDOWN_SECONDS
+                    )
+                    return None
 
-        from schemas.tvdb import LoginPost200ResponseData
+                from schemas.tvdb import LoginPost200ResponseData
 
-        data = LoginPost200ResponseData.model_validate(response.json()["data"])
+                data = LoginPost200ResponseData.model_validate(response.json()["data"])
 
-        if not data.token:
-            logger.error("Failed to obtain TVDB token: No token in response")
-            return None
+                if not data.token:
+                    logger.error("Failed to obtain TVDB token: No token in response")
+                    self._auth_retry_after = (
+                        time.monotonic() + self._AUTH_FAILURE_COOLDOWN_SECONDS
+                    )
+                    return None
 
-        expires_at = now + timedelta(days=25)
-        token_obj = TVDBToken(token=data.token, expires_at=expires_at)
+                expires_at = now + timedelta(days=25)
+                token_obj = TVDBToken(token=data.token, expires_at=expires_at)
+                self.token = token_obj
+                self._auth_retry_after = 0.0
 
-        self._save_token_to_file(token_obj)
+                self._save_token_to_file(token_obj)
 
-        return token_obj
+                return token_obj
+            except (
+                OSError,
+                TimeoutError,
+                httpx.RequestError,
+                requests.RequestException,
+            ) as e:
+                logger.error(f"Error obtaining TVDB token: {e}")
+                self._auth_retry_after = (
+                    time.monotonic() + self._AUTH_FAILURE_COOLDOWN_SECONDS
+                )
+                return None
+            except Exception:
+                logger.exception("Unexpected error obtaining TVDB token")
+                self._auth_retry_after = (
+                    time.monotonic() + self._AUTH_FAILURE_COOLDOWN_SECONDS
+                )
+                return None
 
     def _get_headers(self) -> dict[str, str]:
         """Get request headers with auth token."""
