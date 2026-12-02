@@ -6,7 +6,7 @@ from loguru import logger
 from program.apis.listrr_api import ListrrAPI
 from program.core.runner import MediaItemGenerator, Runner, RunnerResult
 from program.db.db_functions import item_exists_by_any_id
-from program.media.item import MediaItem
+from program.media.item import MediaItem, Movie, Show
 from program.settings import settings_manager
 from program.settings.models import ListrrModel
 
@@ -84,40 +84,54 @@ class Listrr(Runner[ListrrModel]):
             logger.error(f"Failed to fetch items from Listrr: {e}")
             return
 
-        tmdb_ids = [
-            tmdb_id
-            for (imdb_id, tmdb_id) in get_movies_response
-            if not item_exists_by_any_id(imdb_id=imdb_id, tmdb_id=str(tmdb_id))
-        ]
-
-        tvdb_ids = [
-            tvdb_id
-            for (imdb_id, tvdb_id) in get_shows_response
-            if not item_exists_by_any_id(imdb_id=imdb_id, tvdb_id=str(tvdb_id))
-            if tvdb_id is not None
-        ]
+        def _clean_id(val: object) -> str | None:
+            if val is None:
+                return None
+            text = str(val).strip()
+            return text if text and text != "None" else None
 
         listrr_items = list[MediaItem]()
+        seen_keys: set[tuple[str, str | None, str | None]] = set()
 
-        for tmdb_id in tmdb_ids:
-            listrr_items.append(
-                MediaItem(
-                    {
-                        "tmdb_id": tmdb_id,
-                        "requested_by": self.key,
-                    }
-                )
-            )
+        for raw_imdb_id, raw_tmdb_id in get_movies_response:
+            imdb_id = _clean_id(raw_imdb_id)
+            tmdb_id = _clean_id(raw_tmdb_id)
+            if not (imdb_id or tmdb_id):
+                continue
+            dedup_key = ("movie", imdb_id, tmdb_id)
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+            if item_exists_by_any_id(
+                imdb_id=imdb_id, tmdb_id=tmdb_id, item_type="movie"
+            ):
+                continue
+            payload: dict[str, str] = {"requested_by": self.key}
+            if tmdb_id:
+                payload["tmdb_id"] = tmdb_id
+            if imdb_id:
+                payload["imdb_id"] = imdb_id
+            listrr_items.append(Movie(payload))
 
-        for tvdb_id in tvdb_ids:
-            listrr_items.append(
-                MediaItem(
-                    {
-                        "tvdb_id": tvdb_id,
-                        "requested_by": self.key,
-                    }
-                )
-            )
+        for raw_imdb_id, raw_tvdb_id in get_shows_response:
+            imdb_id = _clean_id(raw_imdb_id)
+            tvdb_id = _clean_id(raw_tvdb_id)
+            if not (imdb_id or tvdb_id):
+                continue
+            dedup_key = ("show", imdb_id, tvdb_id)
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+            if item_exists_by_any_id(
+                imdb_id=imdb_id, tvdb_id=tvdb_id, item_type="show"
+            ):
+                continue
+            payload = {"requested_by": self.key}
+            if tvdb_id:
+                payload["tvdb_id"] = tvdb_id
+            if imdb_id:
+                payload["imdb_id"] = imdb_id
+            listrr_items.append(Show(payload))
 
         logger.info(f"Fetched {len(listrr_items)} new items from Listrr")
 
