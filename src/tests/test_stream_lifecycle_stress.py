@@ -276,15 +276,22 @@ def test_stress_monitor_stream_timeouts_under_heavy_churn(mock_vfs):
             mock_vfs._active_streams[k] = s
             orphan_streams.append(s)
 
-        # Run monitor loop under nursery for 10 rapid iterations
+        # Run monitor loop deterministically for one full pass (cancelling when it hits trio.sleep(15))
         async def run_monitor():
-            with trio.fail_after(0.2):
-                await mock_vfs._monitor_stream_timeouts()
+            with trio.fail_after(5.0):
+                with trio.CancelScope() as scope:
 
-        try:
-            await run_monitor()
-        except trio.TooSlowError:
-            pass
+                    async def _stop_after_pass(_delay: float) -> None:
+                        scope.cancel()
+                        await trio.lowlevel.checkpoint()
+
+                    with patch(
+                        "program.services.filesystem.vfs.rivenvfs.trio.sleep",
+                        side_effect=_stop_after_pass,
+                    ):
+                        await mock_vfs._monitor_stream_timeouts()
+
+        await run_monitor()
 
         # All 100 orphaned streams MUST be closed
         assert all(s.close_count == 1 for s in orphan_streams)

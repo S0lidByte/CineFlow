@@ -97,20 +97,12 @@ class StremThru(ScraperService[StremThruConfig]):
         try:
             return self.scrape(item)
         except Exception as e:
+            self._reraise_if_rate_limit(e, "StremThru")
             norm_err = normalize_provider_error(e, provider_name="StremThru")
             if isinstance(norm_err, ProviderRateLimitError):
-                from requests import HTTPError
-
                 from program.utils.exceptions import RateLimitError
 
-                retry_after = None
-                if isinstance(e, HTTPError) and e.response is not None:
-                    raw_ra = e.response.headers.get("Retry-After")
-                    retry_after = int(raw_ra) if raw_ra and raw_ra.isdigit() else None
-                raise RateLimitError(
-                    "StremThru rate limit exceeded",
-                    retry_after=retry_after,
-                ) from e
+                raise RateLimitError("StremThru rate limit exceeded") from e
 
             logger.warning(f"{norm_err} for {item.log_string}")
 
@@ -165,7 +157,7 @@ class StremThru(ScraperService[StremThruConfig]):
                 f"StremThru responded with status {response.status_code} "
                 f"for {item.log_string}"
             )
-            return {}
+            self._raise_for_http_error(response, "StremThru")
 
         try:
             data = TorznabResponse.model_validate(response.json())

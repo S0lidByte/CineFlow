@@ -1951,17 +1951,47 @@ async def reindex_item(
         if payload.item_id:
             item = session.get(MediaItem, payload.item_id)
         elif payload.tvdb_id:
-            item = session.execute(
-                select(MediaItem).where(MediaItem.tvdb_id == payload.tvdb_id)
-            ).scalar_one_or_none()
+            item = (
+                session.execute(
+                    select(MediaItem)
+                    .where(
+                        MediaItem.type.in_(["movie", "show"]),
+                        MediaItem.tvdb_id == payload.tvdb_id,
+                    )
+                    .order_by(MediaItem.id)
+                )
+                .unique()
+                .scalars()
+                .first()
+            )
         elif payload.tmdb_id:
-            item = session.execute(
-                select(MediaItem).where(MediaItem.tmdb_id == payload.tmdb_id)
-            ).scalar_one_or_none()
+            item = (
+                session.execute(
+                    select(MediaItem)
+                    .where(
+                        MediaItem.type.in_(["movie", "show"]),
+                        MediaItem.tmdb_id == payload.tmdb_id,
+                    )
+                    .order_by(MediaItem.id)
+                )
+                .unique()
+                .scalars()
+                .first()
+            )
         elif payload.imdb_id:
-            item = session.execute(
-                select(MediaItem).where(MediaItem.imdb_id == payload.imdb_id)
-            ).scalar_one_or_none()
+            item = (
+                session.execute(
+                    select(MediaItem)
+                    .where(
+                        MediaItem.type.in_(["movie", "show"]),
+                        MediaItem.imdb_id == payload.imdb_id,
+                    )
+                    .order_by(MediaItem.id)
+                )
+                .unique()
+                .scalars()
+                .first()
+            )
 
         if not item:
             raise HTTPException(

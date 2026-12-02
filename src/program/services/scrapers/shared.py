@@ -16,9 +16,7 @@ from RTN import (
 )
 from RTN.exceptions import GarbageTorrent
 from RTN.models import SettingsModel
-from RTN.parser import (
-    get_lev_ratio,  # pyright: ignore[reportUnknownVariableType]
-)
+from RTN.parser import get_lev_ratio  # pyright: ignore[reportUnknownVariableType]
 
 from program.media.item import Episode, MediaItem, Movie, Season, Show
 from program.media.stream import Stream
@@ -702,6 +700,37 @@ def _prepare_rtn_ranking_context(
     return rtn_instance, active_settings, correct_title, aliases
 
 
+def _required_episodes_for_pack(episodes: list[Episode]) -> list[Episode]:
+    """Return aired episodes for pack validation when air dates are populated."""
+
+    released = [episode for episode in episodes if episode.is_released]
+    if released:
+        return released
+    if any(episode.aired_at is not None for episode in episodes):
+        return []
+    return list(episodes)
+
+
+def _season_is_explicitly_unreleased(season: Season) -> bool:
+    """Return True when season metadata shows no episode has aired yet."""
+
+    if season.is_released or any(ep.is_released for ep in season.episodes):
+        return False
+    return season.aired_at is not None or any(
+        ep.aired_at is not None for ep in season.episodes
+    )
+
+
+def _required_seasons_for_show_pack(seasons: list[Season]) -> list[Season]:
+    """Return non-special, released (or undated) seasons for Show pack validation."""
+
+    non_specials = [season for season in seasons if season.number != 0]
+    candidates = non_specials if non_specials else list(seasons)
+    return [
+        season for season in candidates if not _season_is_explicitly_unreleased(season)
+    ]
+
+
 def _streams_from_torrents(
     item: MediaItem,
     torrents: set[Torrent],
@@ -850,15 +879,16 @@ def _accumulate_ranked_torrents(
                     funnel.record_content_filter()
                 continue
 
-            # make sure all of the item seasons are present in the torrent.
+            # make sure all released non-special item seasons are present in the torrent.
             # FIX-11: Only enforce this check when torrent.data.seasons is populated.
             # "Complete Series" releases often carry no season tags, so
             # `season.number in []` always returns False and valid packs get rejected.
+            required_seasons = _required_seasons_for_show_pack(item.seasons)
             if (
                 not manual
                 and torrent.data.seasons
                 and not all(
-                    season.number in torrent.data.seasons for season in item.seasons
+                    season.number in torrent.data.seasons for season in required_seasons
                 )
             ):
                 logger.trace(
@@ -869,10 +899,13 @@ def _accumulate_ranked_torrents(
                 continue
 
             if not manual and torrent.data.episodes and not torrent.data.seasons:
-                if len(item.seasons) == 1:
+                if len(required_seasons) == 1:
+                    required_episodes = _required_episodes_for_pack(
+                        required_seasons[0].episodes
+                    )
                     if not all(
                         episode.number in torrent.data.episodes
-                        for episode in item.seasons[0].episodes
+                        for episode in required_episodes
                     ):
                         logger.trace(
                             f"Skipping torrent with incorrect number of episodes for {item.log_string}: {raw_title}"
@@ -880,7 +913,7 @@ def _accumulate_ranked_torrents(
                         if funnel is not None:
                             funnel.record_content_filter()
                         continue
-                else:
+                elif len(required_seasons) > 1:
                     # Multi-season show: a seasonless episode pack cannot cover all seasons
                     logger.trace(
                         f"Skipping seasonless episode pack for multi-season show {item.log_string}: {raw_title}"
@@ -890,13 +923,17 @@ def _accumulate_ranked_torrents(
                     continue
 
         if isinstance(item, Season):
+            # disregard torrents with incorrect season number
+            # Gate on torrent.data.seasons being non-empty: season-less releases (e.g.
+            # "Complete Series", anime without SXX tags) should not be rejected here.
+            # The earlier check already handles explicit wrong seasons.
             if (
                 not manual
                 and torrent.data.seasons
                 and item.number not in torrent.data.seasons
             ):
                 logger.trace(
-                    f"Skipping torrent with no seasons or incorrect season number for {item.log_string}: {raw_title}"
+                    f"Skipping torrent with incorrect season number for {item.log_string}: {raw_title}"
                 )
                 if funnel is not None:
                     funnel.record_content_filter()
@@ -912,27 +949,13 @@ def _accumulate_ranked_torrents(
                     funnel.record_content_filter()
                 continue
 
-            # disregard torrents with incorrect season number
-            # Gate on torrent.data.seasons being non-empty: season-less releases (e.g.
-            # "Complete Series", anime without SXX tags) should not be rejected here.
-            # The earlier check at line 697-708 already handles explicit wrong seasons.
-            if (
-                not manual
-                and torrent.data.seasons
-                and item.number not in torrent.data.seasons
-            ):
-                logger.trace(
-                    f"Skipping incorrect season torrent for {item.log_string}: {raw_title}"
-                )
-                if funnel is not None:
-                    funnel.record_content_filter()
-                continue
-
+            required_episodes = _required_episodes_for_pack(item.episodes)
             if (
                 not manual
                 and torrent.data.episodes
                 and not all(
-                    episode.number in torrent.data.episodes for episode in item.episodes
+                    episode.number in torrent.data.episodes
+                    for episode in required_episodes
                 )
             ):
                 logger.trace(

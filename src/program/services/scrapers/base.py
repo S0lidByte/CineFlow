@@ -1,13 +1,17 @@
 import hashlib
+import math
 from abc import abstractmethod
-from typing import Literal, TypeVar, cast
+from collections.abc import Mapping
+from typing import Any, Literal, TypeVar, cast
 
 import bencodepy
 from loguru import logger
+from requests import HTTPError
 
 from program.core.runner import Runner
 from program.media.item import Episode, MediaItem, Movie, Season, Show
 from program.settings.models import Observable
+from program.utils.exceptions import RateLimitError
 from program.utils.request import SmartSession
 from program.utils.torrent import extract_infohash
 from program.utils.url_sanitizer import sanitize_url_for_logs
@@ -81,6 +85,72 @@ class ScraperService(Runner[T, "ScraperService", dict[str, str]]):
         Redact sensitive query params before logging URLs.
         """
         return sanitize_url_for_logs(url)
+
+    @staticmethod
+    def parse_retry_after(value: str | None) -> float | None:
+        """Parse an HTTP Retry-After header as a non-negative finite number of seconds."""
+        if value is None:
+            return None
+        try:
+            retry_after = float(value)
+        except (TypeError, ValueError):
+            return None
+        return retry_after if math.isfinite(retry_after) and retry_after >= 0 else None
+
+    @staticmethod
+    def _raise_for_http_error(
+        response: Any,
+        provider_name: str,
+    ) -> None:
+        """Raise RateLimitError on 429 or HTTPError on non-OK HTTP status codes."""
+        if getattr(response, "ok", False):
+            return
+        status_code_obj: object = getattr(response, "status_code", None)
+        status_code = status_code_obj if isinstance(status_code_obj, int) else None
+        headers_obj: object = getattr(response, "headers", None)
+        raw_retry_after: object = (
+            cast(Mapping[str, object], headers_obj).get("Retry-After")
+            if isinstance(headers_obj, Mapping)
+            else None
+        )
+        retry_after_header = (
+            raw_retry_after
+            if isinstance(raw_retry_after, str) or raw_retry_after is None
+            else str(raw_retry_after)
+        )
+        if status_code == 429:
+            raise RateLimitError(
+                f"{provider_name} rate limit exceeded",
+                retry_after=ScraperService.parse_retry_after(retry_after_header),
+            )
+        logger.warning(f"{provider_name} returned HTTP {status_code}")
+        raise_fn = getattr(response, "raise_for_status", None)
+        if callable(raise_fn):
+            raise_fn()
+        err = HTTPError(f"{provider_name} HTTP {status_code}")
+        err.response = response
+        raise err
+
+    @staticmethod
+    def _reraise_if_rate_limit(exc: Exception, provider_name: str) -> None:
+        """Re-raise RateLimitError directly or translate 429 HTTP/message errors."""
+        if isinstance(exc, RateLimitError):
+            raise exc
+        if (
+            isinstance(exc, HTTPError)
+            and exc.response is not None
+            and exc.response.status_code == 429
+        ):
+            retry_after = ScraperService.parse_retry_after(
+                exc.response.headers.get("Retry-After")
+            )
+            raise RateLimitError(
+                f"{provider_name} rate limit exceeded",
+                retry_after=retry_after,
+            ) from exc
+        err_text = str(exc).lower()
+        if "rate limit" in err_text or "rate-limit" in err_text or "429" in err_text:
+            raise RateLimitError(f"{provider_name} rate limit exceeded") from exc
 
     @staticmethod
     def get_infohash_from_url(
