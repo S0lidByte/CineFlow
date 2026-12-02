@@ -26,6 +26,7 @@ from program.contracts.operation_ledger import (
     complete_operation,
     fail_operation,
     renew_lease,
+    reschedule_operation,
 )
 from program.contracts.operation_timeline import serialize_operation_timeline_item
 from program.contracts.outbox_metrics import (
@@ -132,6 +133,15 @@ class _LeaseHeartbeat:
     claim_token: str
     stop_event: threading.Event
     thread: threading.Thread
+
+
+@dataclass(frozen=True, slots=True)
+class DeferredOperationResult:
+    """Signal returned by an outbox handler when external work must be polled again later."""
+
+    delay_seconds: float
+    reason: str | None = None
+    reset_attempts: bool = True
 
 
 class OutboxDispatcher:
@@ -345,6 +355,7 @@ class OutboxDispatcher:
         payload = payload or {}
 
         try:
+            handler_result: Any = None
             handler = self._handlers.get(op_type)
             if handler is not None:
                 handler_arg = OperationLedger(
@@ -357,12 +368,46 @@ class OutboxDispatcher:
                     claim_token=claim_token,
                     worker_id=self.worker_id,
                 )
-                handler(handler_arg, payload)
+                handler_result = handler(handler_arg, payload)
             else:
                 # Default handler: pass-through logging
                 logger.debug(
                     f"Outbox operation {op_id} ({op_type}) executed (no custom handler registered)"
                 )
+
+            if isinstance(handler_result, DeferredOperationResult):
+                delay = max(1.0, float(handler_result.delay_seconds))
+                next_poll_at = datetime.now(UTC) + timedelta(seconds=delay)
+                rescheduled_op: dict[str, Any] | None = None
+                with self._db_session_cm() as session:
+                    rescheduled = reschedule_operation(
+                        session,
+                        op_id,
+                        worker_id=self.worker_id,
+                        claim_token=claim_token,
+                        next_poll_at=next_poll_at,
+                        reason=handler_result.reason,
+                        reset_attempts=handler_result.reset_attempts,
+                    )
+                    if rescheduled is not None:
+                        rescheduled_op = serialize_operation_timeline_item(rescheduled)
+                        session.commit()
+                    else:
+                        session.rollback()
+
+                if rescheduled_op is None:
+                    record_stale_rejection("reschedule")
+                    logger.warning(
+                        f"Outbox operation {op_id} lost ownership before reschedule persistence"
+                    )
+                    return
+
+                self._publish_lifecycle_event("operation_retrying", rescheduled_op)
+                logger.debug(
+                    f"Outbox operation {op_id} ({op_type}) deferred for {delay:.1f}s: "
+                    f"{handler_result.reason or 'still active'}"
+                )
+                return
 
             # Persist before notifying observers or SSE consumers.
             completed_operation: dict[str, Any] | None = None
