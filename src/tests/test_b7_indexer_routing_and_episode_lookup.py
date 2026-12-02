@@ -507,3 +507,25 @@ def test_h2_anime_s01_overflow_allows_explicit_absolute_fallback_when_opted_in()
     # Season 2+ never falls back even when flag is set unless S2 misses
     assert anime.get_absolute_episode(5, season_number=2) is not None
     assert anime.get_absolute_episode(99, season_number=2) is None
+
+
+def test_c3_event_manager_queue_isolates_movie_and_tv_tmdb_namespaces():
+    from program.managers.event_manager import EventManager
+    from program.types import Event
+
+    em = EventManager.__new__(EventManager)
+    movie_event = Event(
+        emitted_by="Overseerr",
+        content_item=Movie({"title": "Movie 1396", "tmdb_id": "1396"}),
+    )
+    tv_candidate = Show({"title": "Breaking Bad", "tmdb_id": "1396"})
+    same_show_candidate = Show({"title": "Breaking Bad", "tmdb_id": "1396"})
+
+    assert em.item_exists_in_queue(tv_candidate, [movie_event]) is False
+    assert (
+        em.item_exists_in_queue(
+            same_show_candidate,
+            [Event(emitted_by="Overseerr", content_item=tv_candidate)],
+        )
+        is True
+    )

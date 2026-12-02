@@ -798,8 +798,19 @@ class EventManager:
             if (content_item := ev.content_item) is None:
                 continue
 
-            if tmdb_id and content_item.tmdb_id == tmdb_id:
-                return True
+            if tmdb_id and str(content_item.tmdb_id) == str(tmdb_id):
+                cand_type = getattr(content_item, "type", None)
+                item_type = getattr(item, "type", None)
+                if (
+                    isinstance(cand_type, str)
+                    and isinstance(item_type, str)
+                    and cand_type in ("movie", "show", "season", "episode")
+                    and item_type in ("movie", "show", "season", "episode")
+                    and (cand_type == "movie") != (item_type == "movie")
+                ):
+                    pass
+                else:
+                    return True
 
             if tvdb_id and content_item.tvdb_id == tvdb_id:
                 return True
