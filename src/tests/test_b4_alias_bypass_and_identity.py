@@ -259,14 +259,42 @@ def test_tv_pack_titleless_file_uses_torrent_name_identity(downloader):
 
 
 def test_tv_anime_arc_inner_file_accepted(downloader):
-    """C4: Legitimate anime arc subtitle in inner filename remains accepted for the Show."""
+    """C4: Legitimate anime arc subtitle in inner filename remains accepted for anime Shows."""
     show, _, _ = _show("Super Dragon Ball Heroes", year=2018)
+    show.is_anime = True
     result = _download(
         "[Grupa Mirai] Super Dragon Ball Heroes Big Bang Mission - 01 [1080p].mkv"
     )
     with patch.object(downloader, "_update_attributes") as update:
         assert downloader.update_item_attributes(show, result) is True
     update.assert_called_once()
+
+
+def test_live_action_spinoff_prefix_and_movie_sample_only_rejected(downloader):
+    """Qodo PR #404 follow-up: non-anime spin-offs and sample-only movie torrents raise mismatch."""
+    walking_dead, _, _ = _show("The Walking Dead", year=2010)
+    with pytest.raises(TorrentContentMismatchException):
+        downloader.update_item_attributes(
+            walking_dead, _download("The.Walking.Dead.World.Beyond.S01E01.1080p.mkv")
+        )
+
+    law_and_order, _, _ = _show("Law & Order", year=1990)
+    with pytest.raises(TorrentContentMismatchException):
+        downloader.update_item_attributes(
+            law_and_order,
+            _download("Law.and.Order.Special.Victims.Unit.S01E01.1080p.mkv"),
+        )
+
+    matrix = Movie(
+        {
+            "imdb_id": "tt0133093",
+            "requested_by": "user",
+            "title": "The Matrix",
+            "year": 1999,
+        }
+    )
+    with pytest.raises(TorrentContentMismatchException):
+        downloader.update_item_attributes(matrix, _download("sample.mkv"))
 
 
 def test_numeric_titles_and_pack_1x01_patterns(downloader):
