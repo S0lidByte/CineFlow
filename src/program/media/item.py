@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any, Literal, Self, TypeVar, cast
 import sqlalchemy
 from kink import di
 from loguru import logger
-from sqlalchemy import Dialect, Index, TypeDecorator
+from sqlalchemy import Dialect, Index, TypeDecorator, text
 from sqlalchemy.orm import (
     Mapped,
     MappedAsDataclass,
@@ -189,6 +189,42 @@ class MediaItem(MappedAsDataclass, Base, kw_only=True):
         Index("ix_mediaitem_content_rating", "content_rating"),
         Index("ix_mediaitem_overseerr_id", "overseerr_id"),
         Index("ix_mediaitem_type_aired_at", "type", "aired_at"),  # Composite index
+        Index(
+            "ux_mediaitem_type_tmdb_id",
+            "type",
+            "tmdb_id",
+            unique=True,
+            postgresql_where=text(
+                "tmdb_id IS NOT NULL AND tmdb_id != '' AND type IN ('movie', 'show')"
+            ),
+            sqlite_where=text(
+                "tmdb_id IS NOT NULL AND tmdb_id != '' AND type IN ('movie', 'show')"
+            ),
+        ),
+        Index(
+            "ux_mediaitem_type_tvdb_id",
+            "type",
+            "tvdb_id",
+            unique=True,
+            postgresql_where=text(
+                "tvdb_id IS NOT NULL AND tvdb_id != '' AND type IN ('movie', 'show')"
+            ),
+            sqlite_where=text(
+                "tvdb_id IS NOT NULL AND tvdb_id != '' AND type IN ('movie', 'show')"
+            ),
+        ),
+        Index(
+            "ux_mediaitem_type_imdb_id",
+            "type",
+            "imdb_id",
+            unique=True,
+            postgresql_where=text(
+                "imdb_id IS NOT NULL AND imdb_id != '' AND type IN ('movie', 'show')"
+            ),
+            sqlite_where=text(
+                "imdb_id IS NOT NULL AND imdb_id != '' AND type IN ('movie', 'show')"
+            ),
+        ),
     )
 
     def __init__(self, item: dict[str, Any] | None) -> None:
