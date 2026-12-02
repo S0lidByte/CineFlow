@@ -280,7 +280,7 @@ class RealDebridDownloader(DownloaderBase):
             logger.error("Failed to retrieve Real-Debrid user info")
             return False
 
-        if not user_info.premium_status:
+        if user_info.premium_status != "premium":
             logger.error("Premium membership required")
             return False
 
