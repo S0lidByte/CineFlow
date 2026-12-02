@@ -1581,12 +1581,15 @@ async def session_action(
             # Extract selected file IDs, filenames, overrides, and active seasons from payload
             file_ids = list[int]()
             selected_filenames = set[str]()
+            idless_filenames = set[str]()
             file_overrides: dict[tuple[int | None, str], list[tuple[int, int]]] = {}
             active_seasons = set[int]()
 
             if isinstance(data, DebridFile):
                 if data.file_id is not None:
                     file_ids.append(data.file_id)
+                elif data.filename:
+                    idless_filenames.add(data.filename)
                 if data.filename:
                     selected_filenames.add(data.filename)
             else:
@@ -1597,6 +1600,8 @@ async def session_action(
                     for episode_num, ep_data in episodes.items():
                         if ep_data.file_id is not None:
                             file_ids.append(ep_data.file_id)
+                        elif ep_data.filename:
+                            idless_filenames.add(ep_data.filename)
                         if ep_data.filename:
                             selected_filenames.add(ep_data.filename)
                             key = (ep_data.file_id, ep_data.filename)
@@ -1632,14 +1637,18 @@ async def session_action(
 
             # Start Manual Download via Downloader Service
             # This handles validation, downloading, and attribute updates in one go
-            success = downloader.start_manual_download(
-                item=item,
-                stream=stream,
-                service=session_service,  # Use service selected in session
-                file_ids=file_ids,
-                selected_filenames=selected_filenames,
-                file_overrides=file_overrides or None,
-            )
+            try:
+                success = downloader.start_manual_download(
+                    item=item,
+                    stream=stream,
+                    service=session_service,  # Use service selected in session
+                    file_ids=file_ids,
+                    selected_filenames=selected_filenames,
+                    file_overrides=file_overrides or None,
+                    idless_filenames=idless_filenames,
+                )
+            except ValueError as err:
+                raise HTTPException(status_code=400, detail=str(err)) from err
 
             if not success:
                 logger.error(f"Manual download failed for {item.log_string}")
