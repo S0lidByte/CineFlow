@@ -1183,18 +1183,14 @@ async def start_manual_session(
                     )
 
                 # Requirement 5: Prevent submission when Real-Debrid service is in cooldown or circuit breaker
-                cooldowns: Any = getattr(
-                    downloader, "_service_cooldowns", None
-                )  # pyright: ignore[reportPrivateUsage]
+                cooldowns_attr = "_service_cooldowns"
+                cooldowns: Any = getattr(downloader, cooldowns_attr, None)
                 if isinstance(cooldowns, dict):
                     cd = cast(datetime | None, cooldowns.get(rd_service.key))
-                    if cd and cd > datetime.now():
-                        retry_seconds: float = (
-                            cd - datetime.now()
-                        ).total_seconds()  # pyright: ignore[reportUnknownVariableType]
-                        retry_int = int(
-                            math.ceil(retry_seconds)
-                        )  # pyright: ignore[reportUnknownArgumentType]
+                    now = datetime.now()
+                    if cd and cd > now:
+                        retry_seconds = float((cd - now).total_seconds())
+                        retry_int = int(math.ceil(retry_seconds))
                         headers: dict[str, str] = {"Retry-After": str(retry_int)}
                         raise HTTPException(
                             status_code=503,

@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session, joinedload, lazyload, selectinload
 from program.core.runner import MediaItemGenerator
 from program.db.base_model import get_base_metadata
 from program.media.state import States
+from program.utils import root_dir
 from program.utils.logging import logger
 
 from .db import db, db_session
@@ -731,16 +732,13 @@ def hard_reset_database() -> None:
         try:
             # Terminate existing connections for PostgreSQL
             if db.engine.name == "postgresql":
-                connection.execute(
-                    text(
-                        """
-                            SELECT pg_terminate_backend(pid)
-                            FROM pg_stat_activity
-                            WHERE datname = current_database()
-                            AND pid <> pg_backend_pid()
-                        """
-                    )
-                )
+                terminate_sql = """
+                    SELECT pg_terminate_backend(pid)
+                    FROM pg_stat_activity
+                    WHERE datname = current_database()
+                    AND pid <> pg_backend_pid()
+                """
+                connection.execute(text(terminate_sql))
 
                 # Drop and recreate schema
                 connection.execute(text("DROP SCHEMA public CASCADE"))
@@ -789,8 +787,6 @@ def hard_reset_database() -> None:
                 # Stamp with head version if no previous version
                 import alembic.command
                 import alembic.config
-
-                from program.utils import root_dir
 
                 alembic_cfg = alembic.config.Config(root_dir / "src" / "alembic.ini")
                 alembic.command.stamp(alembic_cfg, "head")

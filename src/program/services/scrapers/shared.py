@@ -16,9 +16,7 @@ from RTN import (
 )
 from RTN.exceptions import GarbageTorrent
 from RTN.models import SettingsModel
-from RTN.parser import (
-    get_lev_ratio,  # pyright: ignore[reportUnknownVariableType]
-)
+from RTN.parser import get_lev_ratio  # pyright: ignore[reportUnknownVariableType]
 
 from program.media.item import Episode, MediaItem, Movie, Season, Show
 from program.media.stream import Stream
