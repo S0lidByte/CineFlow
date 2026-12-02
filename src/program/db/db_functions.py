@@ -137,11 +137,14 @@ def item_exists_by_any_id(
     tmdb_id: str | None = None,
     imdb_id: str | None = None,
     session: Session | None = None,
+    item_type: str | None = None,
 ) -> bool:
     """
     Check whether any provided identifier corresponds to an existing MediaItem.
 
     At least one of `item_id`, `tvdb_id`, `tmdb_id`, or `imdb_id` must be supplied; otherwise a ValueError is raised.
+    When `item_type` is `"movie"` or a TV type (`"show"`, `"season"`, `"episode"`), `tmdb_id` matching is scoped
+    to that TMDB namespace because TMDB movie and TV IDs are independent sequences.
 
     Returns:
         `true` if at least one matching MediaItem exists, `false` otherwise.
@@ -149,6 +152,8 @@ def item_exists_by_any_id(
     Raises:
         ValueError: If no identifier is provided.
     """
+
+    from sqlalchemy import and_
 
     from program.media.item import MediaItem
 
@@ -164,7 +169,22 @@ def item_exists_by_any_id(
         clauses.append(MediaItem.tvdb_id == str(tvdb_id))
 
     if tmdb_id is not None:
-        clauses.append(MediaItem.tmdb_id == str(tmdb_id))
+        if item_type == "movie":
+            clauses.append(
+                and_(
+                    MediaItem.tmdb_id == str(tmdb_id),
+                    MediaItem.type == "movie",
+                )
+            )
+        elif item_type in ("show", "season", "episode"):
+            clauses.append(
+                and_(
+                    MediaItem.tmdb_id == str(tmdb_id),
+                    MediaItem.type.in_(["show", "season", "episode"]),
+                )
+            )
+        else:
+            clauses.append(MediaItem.tmdb_id == str(tmdb_id))
 
     if imdb_id is not None:
         clauses.append(MediaItem.imdb_id == str(imdb_id))
@@ -601,6 +621,7 @@ def run_thread_with_db_item(
                     tmdb_id=indexed_item.tmdb_id,
                     imdb_id=indexed_item.imdb_id,
                     session=session,
+                    item_type=indexed_item.type,
                 ):
                     logger.debug(
                         f"Item with ID {indexed_item.id} already exists, skipping save"

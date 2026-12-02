@@ -712,6 +712,7 @@ class EventManager:
             item.tvdb_id,
             item.tmdb_id,
             item.imdb_id,
+            item_type=item.type,
         ):
             if self.add_event(
                 Event(

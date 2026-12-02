@@ -357,3 +357,153 @@ async def test_c3_overseerr_webhook_tv_creates_show_and_preserves_tmdb_and_tvdb(
     assert isinstance(added2, Show)
     assert added2.tmdb_id == "1396"
     assert added2.tvdb_id == "81189"
+
+
+def test_c3_overseerr_api_rejects_fractional_ids_and_builds_show_for_tmdb_only_tv():
+    api = OverseerrAPI("test-key", "http://localhost:5055")
+    api.session = MagicMock()
+    api.session.get.return_value = SimpleNamespace(
+        ok=True,
+        json=lambda: {
+            "pageInfo": {"pages": 1, "pageSize": 10, "results": 2, "page": 1},
+            "results": [
+                {
+                    "id": 11,
+                    "type": "tv",
+                    "status": 2,
+                    "media": {
+                        "id": 1,
+                        "mediaType": "tv",
+                        "tmdbId": 1396,
+                        "tvdbId": None,
+                        "status": 3,
+                    },
+                },
+                {
+                    "id": 12,
+                    "type": "movie",
+                    "status": 2,
+                    "media": {
+                        "id": 2,
+                        "mediaType": "movie",
+                        "tmdbId": 27205.5,
+                        "tvdbId": 999.25,
+                        "status": 3,
+                    },
+                },
+            ],
+        },
+    )
+
+    items = api.get_media_requests("Overseerr")
+    assert len(items) == 1
+    assert isinstance(items[0], Show)
+    assert items[0].tmdb_id == "1396"
+    assert items[0].tvdb_id is None
+
+
+def test_c3_tvdb_indexer_preserves_requested_by_on_generic_mediaitem():
+    from program.apis.tvdb_api import SeriesRelease
+
+    tvdb_indexer = TVDBIndexer.__new__(TVDBIndexer)
+    tvdb_indexer.initialized = True
+    tvdb_indexer.api = MagicMock()
+    tvdb_indexer.trakt_api = MagicMock(is_enabled=False)
+    tvdb_indexer.tmdb_api = MagicMock()
+    tvdb_indexer.tmdb_api.get_tv_external_ids.return_value = SimpleNamespace(
+        tvdb_id=81189,
+        imdb_id="tt0903747",
+    )
+    tvdb_indexer.api.get_series.return_value = SeriesRelease.model_validate(
+        {
+            "id": 81189,
+            "name": "Breaking Bad",
+            "firstAired": "2008-01-20",
+            "slug": "breaking-bad",
+            "originalLanguage": "eng",
+            "originalCountry": "usa",
+            "status": {"id": 2, "name": "Ended", "keepUpdated": False},
+        }
+    )
+    tvdb_indexer._add_seasons_to_show = MagicMock()
+
+    raw_item = MediaItem(
+        {"tmdb_id": "1396", "requested_by": "overseerr", "overseerr_id": 77}
+    )
+    results = list(tvdb_indexer.run(raw_item))
+
+    assert len(results) == 1
+    created = results[0].media_items[0]
+    assert isinstance(created, Show)
+    assert created.requested_by == "overseerr"
+    assert created.overseerr_id == 77
+
+
+def test_c3_item_exists_by_any_id_isolates_movie_and_tv_tmdb_namespaces():
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+
+    from program.db.base_model import get_base_metadata
+    from program.db.db_functions import item_exists_by_any_id
+
+    engine = create_engine("sqlite:///:memory:")
+    get_base_metadata().create_all(engine)
+
+    with Session(engine) as session:
+        session.add(Movie({"title": "Movie 1396", "tmdb_id": "1396"}))
+        session.commit()
+
+        assert (
+            item_exists_by_any_id(tmdb_id="1396", session=session, item_type="movie")
+            is True
+        )
+        assert (
+            item_exists_by_any_id(
+                tvdb_id="81189", tmdb_id="1396", session=session, item_type="show"
+            )
+            is False
+        )
+
+        session.add(
+            Show({"title": "Breaking Bad", "tvdb_id": "81189", "tmdb_id": "1396"})
+        )
+        session.commit()
+
+        assert (
+            item_exists_by_any_id(tmdb_id="1396", session=session, item_type="show")
+            is True
+        )
+
+
+def test_h2_flat_lookup_skips_unnumbered_seasons_and_episodes():
+    from sqlalchemy.orm.attributes import set_committed_value
+
+    show = _make_show()
+    unnumbered_season = Season({"title": "Broken Season", "type": "season"})
+    set_committed_value(unnumbered_season, "number", None)
+    unnumbered_ep = Episode({"title": "Broken Ep", "type": "episode"})
+    set_committed_value(unnumbered_ep, "number", None)
+    unnumbered_ep.parent = unnumbered_season
+    show.seasons = [unnumbered_season, *show.seasons]
+
+    ep2 = show.get_absolute_episode(2)
+    assert ep2 is not None and ep2.title == "S01E02"
+
+
+def test_h2_anime_s01_overflow_allows_explicit_absolute_fallback_when_opted_in():
+    anime = Show({"title": "Anime Show", "tvdb_id": "200", "is_anime": True})
+    s1 = _make_season(1, list(range(1, 13)))
+    s2 = _make_season(2, list(range(1, 15)))
+    anime.add_season(s1)
+    anime.add_season(s2)
+
+    # Strict default rejects mismatched season
+    assert anime.get_absolute_episode(25, season_number=1) is None
+    # Downloader anime S01 fallback resolves 25 -> S02E13
+    resolved = anime.get_absolute_episode(
+        25, season_number=1, allow_absolute_fallback=True
+    )
+    assert resolved is not None and resolved.title == "S02E13"
+    # Season 2+ never falls back even when flag is set unless S2 misses
+    assert anime.get_absolute_episode(5, season_number=2) is not None
+    assert anime.get_absolute_episode(99, season_number=2) is None
