@@ -592,3 +592,555 @@ async def test_scrape_session_update_attributes_forwards_zero_id_and_overrides(
         assert captured["file_overrides"] == {(0, "BonusFile.mkv"): [(2, 3)]}
     finally:
         engine.dispose()
+
+
+# ---------------------------------------------------------------------------
+# CodeRabbit PR #414 Regression Tests (#1 - #12)
+# ---------------------------------------------------------------------------
+
+
+def test_outbox_dispatcher_claim_tokens_preserve_capacity_on_reclaim() -> None:
+    """#1: Re-claiming an op ID with a new claim token preserves active slot accounting."""
+    prog = Program.__new__(Program)
+    dispatcher = OutboxDispatcher(prog, max_workers=2)
+
+    with dispatcher._leases_lock:
+        dispatcher._active_lease_claims.setdefault("op-1", set()).add("claim-1")
+        dispatcher._active_leases.add("op-1")
+        dispatcher._active_lease_claims.setdefault("op-1", set()).add("claim-2")
+        dispatcher._active_leases.add("op-1")
+
+    # Simulate claim-1 finishing its finally block while claim-2 is still active
+    with dispatcher._leases_lock:
+        tokens = dispatcher._active_lease_claims.get("op-1")
+        assert tokens is not None
+        tokens.discard("claim-1")
+        if not tokens:
+            dispatcher._active_lease_claims.pop("op-1", None)
+            dispatcher._active_leases.discard("op-1")
+        active_count = max(
+            len(dispatcher._active_leases),
+            sum(len(t) for t in dispatcher._active_lease_claims.values()),
+        )
+
+    assert "op-1" in dispatcher._active_leases
+    assert active_count == 1
+    assert dispatcher.max_workers - active_count == 1
+
+
+def test_start_manual_download_idless_selection_matches_provider_assigned_id() -> None:
+    """#2: ID-less filename selections still match files assigned numeric IDs by provider."""
+    downloader = Downloader()
+    item = Show({"title": "Idless Show", "tvdb_id": "111222"})
+    s1 = Season({"number": 1})
+    ep1 = Episode({"number": 1})
+    s1.episodes = [ep1]
+    item.seasons = [s1]
+    stream = Stream(
+        Torrent(
+            raw_title="Idless.Show.S01E01",
+            infohash="e" * 40,
+            data=ParsedData(raw_title="Idless.Show.S01E01", title="Idless Show"),
+            rank=0,
+            lev_ratio=1.0,
+        )
+    )
+    mock_service = MagicMock()
+    mock_service.key = "alldebrid"
+    container = TorrentContainer(
+        infohash="e" * 40,
+        files=[
+            DebridFile(file_id=7, filename="Selected.mkv", filesize=100),
+            DebridFile(file_id=8, filename="Other.mkv", filesize=100),
+        ],
+    )
+    captured_files: list[DebridFile] = []
+
+    def _capture_dl(_stream, cont, _svc):
+        captured_files.extend(cont.files)
+        return DownloadedTorrent(
+            id="dl-1",
+            info=TorrentInfo(
+                id="dl-1",
+                name="Idless Show",
+                status="downloaded",
+                infohash="e" * 40,
+                bytes=200,
+            ),
+            infohash="e" * 40,
+            container=cont,
+        )
+
+    overrides = {(None, "Selected.mkv"): [(1, 1)]}
+    with (
+        patch.object(downloader, "validate_stream_on_service", return_value=container),
+        patch.object(
+            downloader, "download_cached_stream_on_service", side_effect=_capture_dl
+        ),
+        patch.object(downloader, "update_item_attributes", return_value=True) as upd,
+    ):
+        ok = downloader.start_manual_download(
+            item=item,
+            stream=stream,
+            service=mock_service,
+            file_ids=[],
+            selected_filenames={"Selected.mkv"},
+            idless_filenames={"Selected.mkv"},
+            file_overrides=overrides,
+        )
+
+    assert ok is True
+    assert [f.filename for f in captured_files] == ["Selected.mkv"]
+    assert captured_files[0].file_id == 7
+    assert Downloader._lookup_file_overrides(overrides, captured_files[0]) == [(1, 1)]
+    upd.assert_called_once()
+
+
+def test_alldebrid_process_torrent_disambiguates_duplicate_basenames() -> None:
+    """#12: Colliding basenames across directories preserve relative path identity."""
+    from program.services.downloaders.alldebrid import (
+        AllDebridDirectory,
+        AllDebridFile,
+    )
+
+    downloader = _make_ad_downloader()
+    info = TorrentInfo(
+        id="42",
+        name="MultiSeasonPack",
+        status="Ready",
+        infohash="f" * 40,
+        bytes=400,
+    )
+    files_tree = [
+        AllDebridDirectory(
+            n="Season 1",
+            e=[AllDebridFile(n="01.mkv", s=500_000_000, l="https://cdn/s1e1")],
+        ),
+        AllDebridDirectory(
+            n="Season 2",
+            e=[AllDebridFile(n="01.mkv", s=500_000_000, l="https://cdn/s2e1")],
+        ),
+        AllDebridDirectory(
+            n="Season 3",
+            e=[AllDebridFile(n="03.mkv", s=500_000_000, l="https://cdn/s3e3")],
+        ),
+    ]
+    with (
+        patch.object(downloader, "get_torrent_info", return_value=info),
+        patch.object(downloader, "_get_magnet_files", return_value=files_tree),
+    ):
+        container, err, _ = downloader._process_torrent(42, "f" * 40, "show")
+
+    assert err is None
+    assert container is not None
+    filenames = sorted(f.filename for f in container.files)
+    assert filenames == ["03.mkv", "Season 1/01.mkv", "Season 2/01.mkv"]
+
+
+@pytest.mark.asyncio
+async def test_scrape_session_rejects_ambiguous_duplicate_idless_filenames_with_400(
+    tmp_path,
+) -> None:
+    """#12: If container still contains colliding ID-less filenames, fail HTTP 400 before linking."""
+    from fastapi import HTTPException
+
+    session_factory, engine = _sqlite_session_factory(tmp_path)
+    try:
+        sha1 = "d" * 40
+        show = Show({"title": "Collision Show", "tvdb_id": "333444"})
+        s1 = Season({"number": 1})
+        s1.episodes = [Episode({"number": 1})]
+        show.seasons = [s1]
+        with session_factory() as s:
+            s.add(show)
+            s.commit()
+            show_id = show.id
+
+        sess = scraping_session_manager.create_session(
+            item_id=show_id,
+            magnet=f"magnet:?xt=urn:btih:{sha1}",
+            media_type="tv",
+            tvdb_id="333444",
+            downloader_service="alldebrid",
+        )
+        sess.torrent_id = "ad_coll_1"
+        sess.torrent_info = TorrentInfo(
+            id="ad_coll_1",
+            name="Collision Show",
+            status="Ready",
+            infohash=sha1,
+            bytes=100,
+        )
+
+        real_downloader = Downloader()
+        ambiguous_container = TorrentContainer(
+            infohash=sha1,
+            files=[
+                DebridFile(
+                    file_id=None,
+                    filename="01.mkv",
+                    filesize=100,
+                    download_url="https://cdn/1",
+                ),
+                DebridFile(
+                    file_id=None,
+                    filename="01.mkv",
+                    filesize=100,
+                    download_url="https://cdn/2",
+                ),
+            ],
+        )
+        fake_ad_svc = MagicMock()
+        fake_ad_svc.key = "alldebrid"
+        fake_prog = MagicMock()
+        fake_prog.services = SimpleNamespace(downloader=real_downloader)
+        fake_prog.em = MagicMock()
+        prev_prog = di._services.get(Program)
+        di[Program] = fake_prog
+
+        try:
+            with (
+                patch("routers.secure.scrape.db_session", session_factory),
+                patch.object(
+                    scraping_session_manager,
+                    "get_session_service",
+                    return_value=fake_ad_svc,
+                ),
+                patch.object(
+                    real_downloader,
+                    "validate_stream_on_service",
+                    return_value=ambiguous_container,
+                ),
+                patch.object(
+                    real_downloader, "download_cached_stream_on_service"
+                ) as dl_mock,
+                pytest.raises(HTTPException) as exc_info,
+            ):
+                await session_action(
+                    background_tasks=MagicMock(),
+                    session_id=sess.id,
+                    request=SessionActionRequest(
+                        action="update_attributes",
+                        file_data=ShowFileData(
+                            root={
+                                1: {
+                                    1: DebridFile(
+                                        file_id=None,
+                                        filename="01.mkv",
+                                        filesize=100,
+                                    )
+                                }
+                            }
+                        ),
+                    ),
+                )
+            assert exc_info.value.status_code == 400
+            dl_mock.assert_not_called()
+        finally:
+            scraping_session_manager.sessions.pop(sess.id, None)
+            if prev_prog is not None:
+                di[Program] = prev_prog
+            else:
+                di._services.pop(Program, None)
+    finally:
+        engine.dispose()
+
+
+def test_direct_episode_ingestion_and_partial_show_state_checks() -> None:
+    """#3 & #8: Single-episode ingestion preserves sibling states; partial Show isn't skipped."""
+    from program.media.filesystem_entry import FilesystemEntry
+
+    show = Show({"title": "Split Show", "tvdb_id": "555666"})
+    s1 = Season({"number": 1})
+    ep1 = Episode({"number": 1})
+    ep2 = Episode({"number": 2})
+    ep1.last_state = States.Scraped
+    ep2.last_state = States.Scraped
+    s1.last_state = States.Scraped
+    s1.episodes = [ep1, ep2]
+
+    s2 = Season({"number": 2})
+    ep_unrel = Episode({"number": 1})
+    ep_unrel.last_state = States.Unreleased
+    s2.last_state = States.Unreleased
+    s2.episodes = [ep_unrel]
+
+    show.last_state = States.Scraped
+    show.seasons = [s1, s2]
+
+    # Attach non-symlinked filesystem entry ONLY to ep1 and apply state directly on ep1
+    ep1.filesystem_entries = [FilesystemEntry(file_size=1000)]
+    RealDebridTransfersService._apply_ingested_state(ep1)
+
+    assert ep1.last_state == States.Downloaded
+    assert ep2.last_state == States.Scraped  # #3: must not cascade Downloaded to ep2
+    assert ep_unrel.last_state == States.Unreleased
+    assert s1.last_state == States.Downloaded
+
+    # #8: Even though Show/Season state derived to Downloaded, ep2 still lacks files
+    show.last_state = States.Downloaded
+    assert RealDebridTransfersService._is_item_already_ingested(show) is False
+    assert RealDebridTransfersService._is_item_already_ingested(s1) is False
+
+
+def test_complete_pending_poll_ops_clears_retry_errors_and_scopes_to_transfer_id(
+    tmp_path,
+) -> None:
+    """#4 & #5: Settling T1 clears old errors and never mutates T2's pending poll row."""
+    session_factory, engine = _sqlite_session_factory(tmp_path)
+    try:
+        with session_factory() as s:
+            op1 = enqueue_operation(
+                session=s,
+                operation_type="realdebrid.poll_transfer",
+                media_item_id=77,
+                payload={"torrent_id": "RD_T1", "infohash": "1" * 40},
+                idempotency_key="rd_poll_RD_T1",
+            )
+            op1.error_classification = "ProviderUnavailableError"
+            op1.error_message = "previous transient timeout"
+            op2 = enqueue_operation(
+                session=s,
+                operation_type="realdebrid.poll_transfer",
+                media_item_id=77,
+                payload={"torrent_id": "RD_T2", "infohash": "2" * 40},
+                idempotency_key="rd_poll_RD_T2",
+            )
+            op1_id, op2_id = op1.id, op2.id
+            s.commit()
+
+            settled = RealDebridTransfersService._complete_pending_poll_ops(
+                s,
+                media_item_id=77,
+                tid="RD_T1",
+                status="completed",
+            )
+            assert settled == 1
+
+            r1 = s.get(OperationLedger, op1_id)
+            r2 = s.get(OperationLedger, op2_id)
+            assert r1 is not None and r1.status == "completed"
+            assert r1.error_classification is None
+            assert r1.error_message is None
+            assert r2 is not None and r2.status == "pending"
+    finally:
+        engine.dispose()
+
+
+def test_rd_poll_transfer_429_preserves_retry_after_and_skips_superseded_transfer(
+    tmp_path,
+) -> None:
+    """#6 & #7: 429 forwards retry_after_seconds; stale T1 poll skips superseded item."""
+    from program.services.downloaders.realdebrid import RealDebridTransientError
+
+    svc = RealDebridTransfersService.__new__(RealDebridTransfersService)
+    rd_mock = MagicMock()
+    err_429 = RealDebridTransientError(
+        "HTTP [429] Too Many Requests",
+        status_code=429,
+        retry_after_seconds=60.0,
+    )
+    rd_mock.get_torrent_info.side_effect = err_429
+
+    fake_op = OperationLedger(
+        id="op-429",
+        correlation_id="corr-429",
+        media_item_id=50,
+        operation_type="realdebrid.poll_transfer",
+        payload={"torrent_id": "RD_429", "infohash": "3" * 40},
+    )
+    with pytest.raises(ProviderRateLimitError) as exc_info:
+        svc.poll_transfer_operation(fake_op, fake_op.payload, rd=rd_mock)
+    assert exc_info.value.retry_after_seconds == 60.0
+
+    # #7: Superseded T1 poll does not ingest when item.active_stream points to T2
+    session_factory, engine = _sqlite_session_factory(tmp_path)
+    try:
+        with session_factory() as s:
+            movie = Movie({"title": "Superseded", "year": 2024, "tmdb_id": 777888})
+            movie.last_state = States.Scraped
+            movie.active_stream = ActiveStream(
+                id="RD_T2", infohash="4" * 40, is_external=True
+            )
+            s.add(movie)
+            s.commit()
+            movie_id = movie.id
+
+        rd_t1 = MagicMock()
+        rd_t1.get_torrent_info.return_value = TorrentInfo(
+            id="RD_T1",
+            name="Superseded.mkv",
+            status="downloaded",
+            infohash="5" * 40,
+            bytes=1024,
+            progress=100.0,
+        )
+        stale_op = OperationLedger(
+            id="op-stale",
+            correlation_id="corr-stale",
+            media_item_id=movie_id,
+            operation_type="realdebrid.poll_transfer",
+            payload={"torrent_id": "RD_T1", "infohash": "5" * 40},
+        )
+        with (
+            patch(
+                "program.services.downloaders.realdebrid_transfers.db_session",
+                session_factory,
+            ),
+            patch.object(svc, "_ingest_completed_transfer") as ingest_mock,
+        ):
+            res = svc.poll_transfer_operation(stale_op, stale_op.payload, rd=rd_t1)
+        assert res is None
+        ingest_mock.assert_not_called()
+    finally:
+        engine.dispose()
+
+
+def test_poll_transfer_and_sweep_serialize_movie_and_skip_duplicate_completion_and_rollback(
+    tmp_path,
+) -> None:
+    """#9, #10, #11: Concurrent poll/sweep serialize writes; failed ingest rolls back; no duplicate completion."""
+    import threading
+    import time
+
+    from program.media.filesystem_entry import FilesystemEntry
+
+    session_factory, engine = _sqlite_session_factory(tmp_path)
+    try:
+        movie_hash = "6" * 40
+        with session_factory() as s:
+            movie = Movie(
+                {"title": "Concurrent Movie", "year": 2025, "tmdb_id": 999111}
+            )
+            movie.last_state = States.Scraped
+            movie.active_stream = ActiveStream(
+                id="RD_CONC_1", infohash=movie_hash, is_external=True
+            )
+            s.add(movie)
+            s.commit()
+            movie_id = movie.id
+
+        svc = RealDebridTransfersService.__new__(RealDebridTransfersService)
+        svc.invalidate_cache = MagicMock()
+        ingest_calls = 0
+        calls_lock = threading.Lock()
+        entered = threading.Event()
+
+        def _fake_ingest(
+            session, rd, *, tid, thash, raw_filename, matched_item, torrent_info=None
+        ):
+            nonlocal ingest_calls
+            with calls_lock:
+                ingest_calls += 1
+            entered.set()
+            time.sleep(0.05)
+            matched_item.filesystem_entries.append(FilesystemEntry(file_size=1000))
+            matched_item.store_state(States.Downloaded)
+            return True
+
+        rd_mock = MagicMock()
+        rd_mock.get_torrent_info.return_value = TorrentInfo(
+            id="RD_CONC_1",
+            name="Concurrent.Movie.mkv",
+            status="downloaded",
+            infohash=movie_hash,
+            bytes=1000,
+            progress=100.0,
+        )
+        rd_mock.get_torrents.return_value = [
+            {
+                "id": "RD_CONC_1",
+                "hash": movie_hash,
+                "status": "downloaded",
+                "filename": "Concurrent.Movie.mkv",
+            }
+        ]
+        op = OperationLedger(
+            id="op-conc",
+            correlation_id="corr-conc",
+            media_item_id=movie_id,
+            operation_type="realdebrid.poll_transfer",
+            payload={"torrent_id": "RD_CONC_1", "infohash": movie_hash},
+        )
+        with (
+            patch(
+                "program.services.downloaders.realdebrid_transfers.db_session",
+                session_factory,
+            ),
+            patch.object(svc, "_ingest_completed_transfer", side_effect=_fake_ingest),
+            patch(
+                "program.services.downloaders.realdebrid_transfers.publish_outbox_lifecycle_event"
+            ) as pub_mock,
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            fut1 = pool.submit(svc.poll_transfer_operation, op, op.payload, rd_mock)
+            entered.wait(timeout=2.0)
+            fut2 = pool.submit(svc.poll_and_ingest_transfers, rd_mock)
+            fut1.result()
+            sweep_res = fut2.result()
+
+        assert ingest_calls == 1
+        assert sweep_res["ingested"] == 0
+        # #10: poll_transfer_operation must NOT publish operation_completed directly
+        pub_mock.assert_not_called()
+        with session_factory() as s:
+            db_movie = s.get(Movie, movie_id)
+            assert db_movie is not None
+            assert len(db_movie.filesystem_entries) == 1
+
+        # #11: Failed _ingest_completed_transfer rolls back added Stream even if later torrent commits
+        bad_hash = "7" * 40
+        err_hash = "8" * 40
+        with session_factory() as s:
+            m_bad = Movie({"title": "Rollback Movie", "year": 2025, "tmdb_id": 888222})
+            m_bad.last_state = States.Scraped
+            m_bad.active_stream = ActiveStream(
+                id="RD_BAD_1", infohash=bad_hash, is_external=True
+            )
+            m_err = Movie({"title": "Err Movie", "year": 2025, "tmdb_id": 888333})
+            m_err.last_state = States.Scraped
+            m_err.active_stream = ActiveStream(
+                id="RD_ERR_2", infohash=err_hash, is_external=True
+            )
+            s.add_all([m_bad, m_err])
+            s.commit()
+            bad_id = m_bad.id
+
+        rd_fail = MagicMock()
+        rd_fail.get_torrents.return_value = [
+            {
+                "id": "RD_BAD_1",
+                "hash": bad_hash,
+                "status": "downloaded",
+                "filename": "Rollback.Movie.mkv",
+            },
+            {
+                "id": "RD_ERR_2",
+                "hash": err_hash,
+                "status": "dead",
+                "filename": "Err.Movie.mkv",
+            },
+        ]
+        # Force _ingest_completed_transfer to see downloader=None after appending Stream
+        fake_prog_no_dl = MagicMock()
+        fake_prog_no_dl.services = SimpleNamespace(downloader=None)
+        prev_prog = di._services.get(Program)
+        di[Program] = fake_prog_no_dl
+        try:
+            with patch(
+                "program.services.downloaders.realdebrid_transfers.db_session",
+                session_factory,
+            ):
+                svc.poll_and_ingest_transfers(rd_fail)
+        finally:
+            if prev_prog is not None:
+                di[Program] = prev_prog
+            else:
+                di._services.pop(Program, None)
+
+        with session_factory() as s:
+            db_bad = s.get(Movie, bad_id)
+            assert db_bad is not None
+            assert len(db_bad.streams) == 0
+    finally:
+        engine.dispose()

@@ -185,6 +185,7 @@ class OutboxDispatcher:
         self._lifecycle_listeners: list[OutboxLifecycleListener] = []
         self._lifecycle_listeners_lock = threading.Lock()
         self._active_leases: set[str] = set()
+        self._active_lease_claims: dict[str, set[str]] = {}
         self._lease_heartbeats: dict[tuple[str, str], _LeaseHeartbeat] = {}
         self._leases_lock = threading.Lock()
 
@@ -277,11 +278,15 @@ class OutboxDispatcher:
             return
 
         with self._leases_lock:
-            available_slots = max(0, self.max_workers - len(self._active_leases))
+            active_count = max(
+                len(self._active_leases),
+                sum(len(tokens) for tokens in self._active_lease_claims.values()),
+            )
+            available_slots = max(0, self.max_workers - active_count)
 
         if available_slots <= 0:
             logger.debug(
-                f"OutboxDispatcher [{self.worker_id}] at full capacity ({len(self._active_leases)}/{self.max_workers} active leases). Skipping claim."
+                f"OutboxDispatcher [{self.worker_id}] at full capacity ({active_count}/{self.max_workers} active leases). Skipping claim."
             )
             return
 
@@ -325,8 +330,13 @@ class OutboxDispatcher:
             self._publish_lifecycle_event("operation_started", operation)
 
             with self._leases_lock:
+                self._active_lease_claims.setdefault(op_id, set()).add(claim_token)
                 self._active_leases.add(op_id)
-                set_active_leases(len(self._active_leases))
+                active_count = max(
+                    len(self._active_leases),
+                    sum(len(tokens) for tokens in self._active_lease_claims.values()),
+                )
+                set_active_leases(active_count)
             self._start_lease_heartbeat(op_id, claim_token)
 
             self._executor.submit(
@@ -447,8 +457,19 @@ class OutboxDispatcher:
         finally:
             self._stop_lease_heartbeat(op_id, claim_token)
             with self._leases_lock:
-                self._active_leases.discard(op_id)
-                set_active_leases(len(self._active_leases))
+                tokens = self._active_lease_claims.get(op_id)
+                if tokens is not None:
+                    tokens.discard(claim_token)
+                    if not tokens:
+                        self._active_lease_claims.pop(op_id, None)
+                        self._active_leases.discard(op_id)
+                else:
+                    self._active_leases.discard(op_id)
+                active_count = max(
+                    len(self._active_leases),
+                    sum(len(t) for t in self._active_lease_claims.values()),
+                )
+                set_active_leases(active_count)
             reset_correlation_id(token)
 
     def _start_lease_heartbeat(self, operation_id: str, claim_token: str) -> None:
