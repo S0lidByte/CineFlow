@@ -40,8 +40,14 @@ def test_tvdb_api_startup_non_fatal_on_outage_and_lazy_token_recovery(
     monkeypatch.setattr("program.apis.tvdb_api.SmartSession", lambda **kw: mock_session)
 
     # Must not raise SystemExit(0) or propagate ConnectionError during startup
+    now = 100.0
+    monkeypatch.setattr("program.apis.tvdb_api.time.monotonic", lambda: now)
     api = TVDBApi()
     assert api.token is None
+
+    # During outage cooldown, repeat calls fail fast without hammering login
+    assert api.get_series("42") is None
+    assert mock_session.post.call_count == 1
 
     # HTTP 503 during startup is also non-fatal and raises TVDBApiError only on demand
     mock_session.post.side_effect = None
@@ -52,16 +58,15 @@ def test_tvdb_api_startup_non_fatal_on_outage_and_lazy_token_recovery(
     with pytest.raises(TVDBApiError):
         api_503._get_headers()
 
-    # Subsequent demand recovers lazily and caches self.token without re-authenticating every call
+    # After cooldown expires, demand recovers lazily and caches self.token
+    now += api._AUTH_FAILURE_COOLDOWN_SECONDS + 1.0
     mock_session.post.reset_mock()
     mock_session.post.return_value = MagicMock(
         ok=True,
         status_code=200,
         json=lambda: {"data": {"token": "lazy-tvdb-token-123"}},
     )
-    headers_first = (
-        api.get_headers() if hasattr(api, "get_headers") else api._get_headers()
-    )
+    headers_first = api._get_headers()
     headers_second = api._get_headers()
 
     assert headers_first["Authorization"] == "Bearer lazy-tvdb-token-123"

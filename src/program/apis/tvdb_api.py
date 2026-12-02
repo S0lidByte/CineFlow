@@ -2,9 +2,12 @@
 
 import json
 import threading
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
+import httpx
+import requests
 from loguru import logger
 from pydantic import BaseModel
 
@@ -95,11 +98,13 @@ class TVDBApi:
 
     BASE_URL = "https://api4.thetvdb.com/v4"
     TOKEN_FILE = Path(data_dir_path, "tvdb_token.json")
+    _AUTH_FAILURE_COOLDOWN_SECONDS = 5.0
 
     def __init__(self):
         self.api_key = "6be85335-5c4f-4d8d-b945-d3ed0eb8cdce"
         self.token: TVDBToken | None = None
         self._auth_lock = threading.Lock()
+        self._auth_retry_after = 0.0
         self.last_new_release_check: datetime | None = None
 
         self.session = SmartSession(
@@ -305,12 +310,20 @@ class TVDBApi:
             if existing and existing.expires_at > now:
                 return existing
 
+            monotonic_now = time.monotonic()
+            retry_after = getattr(self, "_auth_retry_after", 0.0)
+            if monotonic_now < retry_after:
+                return None
+
             try:
                 payload = {"apikey": self.api_key}
                 response = self.session.post("login", json=payload)
 
                 if not response.ok:
                     logger.error(f"Failed to obtain TVDB token: {response.status_code}")
+                    self._auth_retry_after = (
+                        time.monotonic() + self._AUTH_FAILURE_COOLDOWN_SECONDS
+                    )
                     return None
 
                 from schemas.tvdb import LoginPost200ResponseData
@@ -319,17 +332,35 @@ class TVDBApi:
 
                 if not data.token:
                     logger.error("Failed to obtain TVDB token: No token in response")
+                    self._auth_retry_after = (
+                        time.monotonic() + self._AUTH_FAILURE_COOLDOWN_SECONDS
+                    )
                     return None
 
                 expires_at = now + timedelta(days=25)
                 token_obj = TVDBToken(token=data.token, expires_at=expires_at)
                 self.token = token_obj
+                self._auth_retry_after = 0.0
 
                 self._save_token_to_file(token_obj)
 
                 return token_obj
-            except Exception as e:
+            except (
+                OSError,
+                TimeoutError,
+                httpx.RequestError,
+                requests.RequestException,
+            ) as e:
                 logger.error(f"Error obtaining TVDB token: {e}")
+                self._auth_retry_after = (
+                    time.monotonic() + self._AUTH_FAILURE_COOLDOWN_SECONDS
+                )
+                return None
+            except Exception:
+                logger.exception("Unexpected error obtaining TVDB token")
+                self._auth_retry_after = (
+                    time.monotonic() + self._AUTH_FAILURE_COOLDOWN_SECONDS
+                )
                 return None
 
     def _get_headers(self) -> dict[str, str]:

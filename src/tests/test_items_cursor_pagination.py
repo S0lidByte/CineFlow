@@ -8,6 +8,7 @@ import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from cachetools import TTLCache
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
@@ -313,9 +314,10 @@ def test_invalid_cursor_handling(items_client):
     )
 
 
-def test_items_count_cache_isolated_across_distinct_filters(items_client):
+def test_items_count_cache_isolated_across_distinct_filters(items_client, monkeypatch):
     """NEW-C2: Distinct search/states/type filters must never share _get_items_count_cache entries."""
-    _get_items_count_cache.clear()
+    fixed_cache: TTLCache[str, int] = TTLCache(maxsize=1024, ttl=5, timer=lambda: 0.0)
+    monkeypatch.setattr("routers.secure.items._get_items_count_cache", fixed_cache)
     headers = _signed_bff_headers()
 
     r_one = items_client.get("/api/v1/items?search=Movie%2001", headers=headers)
@@ -368,4 +370,4 @@ def test_items_count_cache_isolated_across_distinct_filters(items_client):
     assert r_tmdb_999.status_code == 200
     assert r_tmdb_999.json()["total_items"] == 0
 
-    assert len(_get_items_count_cache) == 11
+    assert len(fixed_cache) == 11
