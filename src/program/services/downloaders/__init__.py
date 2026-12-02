@@ -743,14 +743,15 @@ class Downloader(Runner[None, DownloaderBase]):
             return True
 
         # Treat generic container extensions and bare pack/episode markers (e.g.
-        # "mkv", "S01E01", "1x01", "Season 01/01") as unknown title metadata so
-        # multi-file season packs can fall back to the parent torrent name. Leave
-        # numeric movie titles ("1917") and standalone show titles ("1883", "24")
-        # intact so mismatches are still detected.
+        # "mkv", "S01E01", "1x01", "Season 01/01") as unknown title metadata for
+        # TV items so multi-file season packs can fall back to the parent torrent
+        # name. Leave Movie items (including sample-only torrents) and numeric
+        # standalone titles ("1917", "1883", "24") strict so mismatches trigger.
+        is_tv_item = isinstance(item, (Show, Season, Episode))
         has_tv_numbers = bool(
             getattr(file_data, "episodes", None) or getattr(file_data, "seasons", None)
         )
-        if (
+        if is_tv_item and (
             parsed_normalized
             in {"mkv", "mp4", "avi", "mov", "wmv", "ts", "m2ts", "sample"}
             or re.fullmatch(
@@ -762,18 +763,25 @@ class Downloader(Runner[None, DownloaderBase]):
                 parsed_normalized,
             )
             or (
-                isinstance(item, (Show, Season, Episode))
-                and not has_tv_numbers
+                not has_tv_numbers
                 and re.fullmatch(r"\d+(?:\s+\d+)*", parsed_normalized) is not None
             )
         ):
             return None
 
-        if isinstance(item, (Show, Season, Episode)) and any(
-            len(eid.split()) >= 2
-            and len(eid) >= 8
-            and parsed_identity.startswith(f"{eid} ")
-            for eid in expected_identities
+        is_anime_show = bool(
+            getattr(item, "is_anime", False)
+            or getattr(getattr(item, "top_parent", None), "is_anime", False)
+        )
+        if (
+            is_tv_item
+            and is_anime_show
+            and any(
+                len(eid.split()) >= 2
+                and len(eid) >= 8
+                and parsed_identity.startswith(f"{eid} ")
+                for eid in expected_identities
+            )
         ):
             return True
 
