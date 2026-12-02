@@ -640,9 +640,29 @@ def run_thread_with_db_item(
 
                     return indexed_item.id
 
+                def _is_unique_violation(exc: IntegrityError) -> bool:
+                    pgcode = getattr(exc.orig, "pgcode", None)
+                    if pgcode == "23505":
+                        return True
+                    err_text = str(exc).lower()
+                    return (
+                        "unique constraint" in err_text or "duplicate key" in err_text
+                    )
+
                 indexed_item.store_state()
 
                 session.add(indexed_item)
+                try:
+                    # Flush before outbox enqueue so indexed_item.id is populated and unique races abort early
+                    session.flush()
+                except IntegrityError as e:
+                    if _is_unique_violation(e):
+                        logger.debug(
+                            f"Item ({indexed_item.log_string}) already exists during flush, skipping"
+                        )
+                        session.rollback()
+                        return None
+                    raise
 
                 if not cancellation_event.is_set():
                     try:
@@ -666,7 +686,7 @@ def run_thread_with_db_item(
                     try:
                         session.commit()
                     except IntegrityError as e:
-                        if "duplicate key value violates unique constraint" in str(e):
+                        if _is_unique_violation(e):
                             logger.debug(
                                 f"Item with ID {event.item_id} was added by another process, skipping"
                             )
