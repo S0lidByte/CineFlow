@@ -116,7 +116,8 @@ async def get_settings_schema_for_keys(
 
     for key in requested_keys:
         field_info = model_fields[key]
-        adapter: TypeAdapter[Any] = TypeAdapter(field_info.annotation)
+        annotation = field_info.annotation if field_info.annotation is not None else Any
+        adapter: TypeAdapter[Any] = TypeAdapter(annotation)
         field_schema = adapter.json_schema(ref_template="#/$defs/{model}")
 
         if "$defs" in field_schema:
