@@ -18,6 +18,8 @@ class SubtitleItem(BaseModel):
     movie_name: str | None
     provider: str
     score: float
+    season: int | None = None
+    episode: int | None = None
 
 
 class SubtitleProvider(ABC):

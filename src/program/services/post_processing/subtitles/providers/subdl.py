@@ -9,6 +9,8 @@ language codes; downloads are ZIP archives containing ``.srt`` files.
 from __future__ import annotations
 
 import io
+import os
+import re
 import zipfile
 from typing import Any, cast
 from urllib.parse import urljoin
@@ -45,22 +47,167 @@ def alpha3_to_alpha2(language: str) -> str:
     return "en"
 
 
-def extract_srt_from_zip(buffer: bytes) -> str | None:
-    """Extract the first ``.srt`` file from a ZIP archive."""
+def _coerce_int(value: Any) -> int | None:
+    """Coerce ints and numeric strings (excluding booleans) into integers."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if cleaned.isdigit():
+            try:
+                return int(cleaned)
+            except ValueError:
+                return None
+    return None
+
+
+def _decode_srt_bytes(raw: bytes) -> str:
+    """Decode subtitle bytes trying common UTF-8 / Latin-1 encodings."""
+    for encoding in ("utf-8-sig", "utf-8", "latin-1"):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def _zip_entry_matches_episode(
+    entry_name: str, *, season: int | None, episode: int
+) -> int:
+    """
+    Score how strongly a ZIP entry filename matches the target episode.
+
+    Returns:
+        3 = exact (season + episode) match (e.g. S01E02 / 1x02)
+        2 = episode marker match without a conflicting season (e.g. E02 / Episode 2)
+        1 = ambiguous (no recognizable episode marker in entry filename)
+        0 = explicitly belongs to a different season or episode
+    """
+    full_norm = entry_name.replace("\\", "/").lower()
+    norm = os.path.basename(full_norm)
+
+    # Check explicit SxxEyy or Sxx x Eyy pairs (basename first, then full entry path)
+    se_pattern = r"(?:^|[^a-z0-9])s0*(\d+)[\s._-]*e0*(\d+)(?:[^0-9]|$)"
+    x_pattern = r"(?:^|[^0-9])0*(\d+)x0*(\d+)(?:[^0-9]|$)"
+    for target in (norm, full_norm):
+        se_pairs = [
+            (int(m.group(1)), int(m.group(2))) for m in re.finditer(se_pattern, target)
+        ] + [(int(m.group(1)), int(m.group(2))) for m in re.finditer(x_pattern, target)]
+        if se_pairs:
+            for s_num, e_num in se_pairs:
+                if e_num == episode and (season is None or s_num == season):
+                    return 3
+            return 0
+
+    # Check standalone season marker without episode in pair; reject wrong season
+    season_nums = [
+        int(m.group(1))
+        for m in re.finditer(
+            r"(?:^|[^a-z0-9])(?:s|season)[\s._-]*0*(\d+)(?:[^0-9]|$)",
+            full_norm,
+        )
+    ]
+    if season is not None and season_nums and season not in season_nums:
+        return 0
+
+    # Check standalone episode marker (E02, Ep02, Episode 2), basename first then full path;
+    # fall back to bare numeric stem (e.g. 02.srt) only if no explicit marker exists.
+    ep_pattern = r"(?:^|[^a-z0-9])(?:e|ep|episode)[\s._-]*0*(\d+)(?:[^0-9]|$)"
+    for target in (norm, full_norm):
+        ep_markers = [int(m.group(1)) for m in re.finditer(ep_pattern, target)]
+        if ep_markers:
+            return 2 if episode in ep_markers else 0
+
+    stem_match = re.match(r"^0*(\d+)(?:[._\-\s].*)?\.srt$", norm)
+    if stem_match:
+        return 2 if int(stem_match.group(1)) == episode else 0
+
+    return 1
+
+
+def extract_srt_from_zip(
+    buffer: bytes,
+    *,
+    season: int | None = None,
+    episode: int | None = None,
+) -> str | None:
+    """Extract the matching ``.srt`` file from a SubDL ZIP archive."""
     try:
         with zipfile.ZipFile(io.BytesIO(buffer)) as zf:
+            candidates: list[str] = []
             for name in zf.namelist():
-                if name.lower().endswith(".srt") and not name.endswith("/"):
-                    raw = zf.read(name)
-                    for encoding in ("utf-8-sig", "utf-8", "latin-1"):
-                        try:
-                            return raw.decode(encoding)
-                        except UnicodeDecodeError:
-                            continue
-                    return raw.decode("utf-8", errors="replace")
+                norm_name = name.replace("\\", "/")
+                parts = [p for p in norm_name.split("/") if p]
+                if (
+                    norm_name.lower().endswith(".srt")
+                    and not norm_name.endswith("/")
+                    and "__MACOSX" not in parts
+                    and bool(parts)
+                    and not parts[-1].startswith("._")
+                ):
+                    candidates.append(name)
+            if not candidates:
+                return None
+
+            if episode is None:
+                return _decode_srt_bytes(zf.read(candidates[0]))
+
+            best_name: str | None = None
+            best_rank = 0
+            for name in candidates:
+                rank = _zip_entry_matches_episode(name, season=season, episode=episode)
+                if rank > best_rank:
+                    best_rank = rank
+                    best_name = name
+                    if rank == 3:
+                        break
+
+            # Allow ambiguous/untagged file only when the ZIP has a single .srt file
+            if best_rank >= 2 or (best_rank == 1 and len(candidates) == 1):
+                if best_name is not None:
+                    return _decode_srt_bytes(zf.read(best_name))
+            return None
     except zipfile.BadZipFile as exc:
         logger.warning(f"SubDL ZIP extract failed: {exc}")
     return None
+
+
+def _score_subdl_candidate(
+    sub: dict[str, Any],
+    *,
+    tmdb_id: str | None,
+    requested_filename: str | None,
+) -> float:
+    """
+    Score SubDL candidates on the same 0-10000 scale used by OpenSubtitles.
+
+    IMDb/TMDB matches start at 2500 (matching OpenSubtitles IMDb level), with a
+    bonus for matching TMDB ID and overlapping release tokens while remaining below
+    OpenSubtitles exact hash (10000) and tag (5000) matches.
+    """
+    score = 2500.0
+    if tmdb_id:
+        score += 100.0
+
+    if requested_filename:
+        req_tokens = {
+            tok
+            for tok in re.findall(r"[a-z0-9]+", requested_filename.lower())
+            if len(tok) >= 3 and tok not in {"mkv", "mp4", "avi", "srt"}
+        }
+        release_text = str(sub.get("release_name") or sub.get("name") or "").lower()
+        rel_tokens = {
+            tok
+            for tok in re.findall(r"[a-z0-9]+", release_text)
+            if len(tok) >= 3 and tok not in {"mkv", "mp4", "avi", "srt"}
+        }
+        if req_tokens and rel_tokens:
+            overlap = len(req_tokens & rel_tokens) / max(1, len(req_tokens))
+            score += round(min(1200.0, overlap * 1200.0), 1)
+
+    return score
 
 
 class SubDLProvider(SubtitleProvider):
@@ -129,7 +276,7 @@ class SubDLProvider(SubtitleProvider):
             response.raise_for_status()
             payload_raw: Any = response.json()
         except Exception as exc:
-            logger.error(f"SubDL search failed: {exc}")
+            logger.error(f"SubDL search failed: {redact_text(str(exc))}")
             return []
 
         if not isinstance(payload_raw, dict):
@@ -152,9 +299,23 @@ class SubDLProvider(SubtitleProvider):
             if not isinstance(entry_any, dict):
                 continue
             sub = cast(dict[str, Any], entry_any)
-            if media_type == "tv":
-                if sub.get("season") != season or sub.get("episode") != episode:
+            if media_type == "tv" and season is not None and episode is not None:
+                sub_season = _coerce_int(sub.get("season"))
+                sub_episode = _coerce_int(sub.get("episode"))
+                ep_from = _coerce_int(sub.get("episode_from"))
+                ep_to = _coerce_int(sub.get("episode_end"))
+
+                if sub_season is not None and sub_season != season:
                     continue
+                if sub_episode is not None:
+                    if sub_episode != episode:
+                        continue
+                else:
+                    if ep_from is not None and episode < ep_from:
+                        continue
+                    if ep_to is not None and episode > ep_to:
+                        continue
+
             sub_lang = str(sub.get("lang") or "").lower()
             if sub_lang and alpha3_to_alpha2(sub_lang) != lang_alpha2:
                 # API may still return other langs; keep exact match when present
@@ -182,7 +343,13 @@ class SubDLProvider(SubtitleProvider):
                     movie_hash=None,
                     movie_name=movie_name,
                     provider=self.name,
-                    score=50.0,
+                    score=_score_subdl_candidate(
+                        sub,
+                        tmdb_id=tmdb_id,
+                        requested_filename=filename,
+                    ),
+                    season=season if media_type == "tv" else None,
+                    episode=episode if media_type == "tv" else None,
                 )
             )
 
@@ -201,7 +368,11 @@ class SubDLProvider(SubtitleProvider):
         try:
             response = self._client.get(download_url, timeout=httpx.Timeout(60.0))
             response.raise_for_status()
-            content = extract_srt_from_zip(response.content)
+            content = extract_srt_from_zip(
+                response.content,
+                season=subtitle_info.season,
+                episode=subtitle_info.episode,
+            )
             if content is None:
                 logger.warning(
                     f"SubDL download had no .srt in ZIP: {safe_download_url}"

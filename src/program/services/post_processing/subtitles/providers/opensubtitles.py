@@ -145,6 +145,14 @@ def normalize_language_to_alpha3(language: str) -> str:
         return "eng"
 
 
+def _is_vip_stub_notice(content: str) -> bool:
+    """Return True when decoded subtitle content is a short OpenSubtitles VIP stub."""
+    if "opensubtitles vip" not in content.lower():
+        return False
+    # Preserve complete subtitles that only mention "OpenSubtitles VIP" in credits.
+    return content.count("-->") <= 5 and len(content.strip()) < 1500
+
+
 class OpenSubtitlesProvider(SubtitleProvider):
     """
     OpenSubtitles XML-RPC provider implementation.
@@ -463,8 +471,11 @@ class OpenSubtitlesProvider(SubtitleProvider):
 
             content = self._decode_subtitle_content(decompressed_data)
 
-            if content and "opensubtitles vip" in content.lower():
-                logger.debug("Received VIP-only content")
+            if content and _is_vip_stub_notice(content):
+                logger.warning(
+                    "OpenSubtitles returned VIP-only stub content; skipping candidate"
+                )
+                return None
 
             logger.debug("Downloaded subtitle successfully")
 

@@ -2902,13 +2902,12 @@ class RivenVFS(pyfuse3.Operations):
                     logger.error(f"Invalid subtitle identifier: {original_filename}")
                     raise pyfuse3.FUSEError(errno.ENOENT)
 
-                parts = original_filename.split(":", 2)
+                suffix = original_filename.removeprefix("subtitle:")
+                parent_original_filename, sep, language = suffix.rpartition(":")
 
-                if len(parts) != 3:
+                if not sep or not parent_original_filename or not language:
                     logger.error(f"Malformed subtitle identifier: {original_filename}")
                     raise pyfuse3.FUSEError(errno.ENOENT)
-
-                _, parent_original_filename, language = parts
 
                 # Fetch subtitle content from database (subtitles are small, read once)
                 subtitle_content = handle_info.get("subtitle_content")
