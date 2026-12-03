@@ -1503,12 +1503,45 @@ async def blacklist_stream(
         # Active stream blacklisting lifecycle
         # Step 1: Capture refresh paths before ORM cleanup
         refresh_paths: list[str] = []
-        media_entry = getattr(item, "media_entry", None)
-        if media_entry and getattr(media_entry, "path", None):
-            refresh_paths.append(str(media_entry.path))
+        program = di[Program]
+        updater = getattr(getattr(program, "services", None), "updater", None)
+        library_path: Any = getattr(updater, "library_path", None)
+        library_path_str: str | None = (
+            os.fspath(cast(os.PathLike[str] | str, library_path))
+            if isinstance(library_path, (str, os.PathLike))
+            else None
+        )
+
+        media_entry: Any = getattr(item, "media_entry", None)
+        if media_entry:
+            get_paths = getattr(media_entry, "get_all_vfs_paths", None)
+            if callable(get_paths):
+                raw_paths: Any = get_paths()
+                if isinstance(raw_paths, (list, tuple, set)):
+                    for vfs_path in cast(
+                        list[Any] | tuple[Any, ...] | set[Any], raw_paths
+                    ):
+                        if not vfs_path:
+                            continue
+                        vfs_path_str = str(vfs_path)
+                        if library_path_str and not vfs_path_str.startswith(
+                            library_path_str
+                        ):
+                            abs_path = os.path.join(
+                                library_path_str, vfs_path_str.lstrip("/")
+                            ).replace("\\", "/")
+                        else:
+                            abs_path = vfs_path_str.replace("\\", "/")
+                        refresh_path = os.path.dirname(abs_path).replace("\\", "/")
+                        if refresh_path and refresh_path not in refresh_paths:
+                            refresh_paths.append(refresh_path)
+
+            if not refresh_paths and isinstance(
+                getattr(media_entry, "path", None), str
+            ):
+                refresh_paths.append(str(media_entry.path))
 
         # Step 2: Mutate the stream owner and reset the active playback consumer.
-        program = di[Program]
 
         def reset_consumer_after_blacklist(
             consumer: MediaItem, _session: Session
@@ -1707,14 +1740,29 @@ async def reset_item_streams(
             finally:
                 item.blacklisted_streams.extend(local_blacklist)
 
+            existing_by_hash = {
+                s.infohash: s for s in item.streams if getattr(s, "infohash", None)
+            }
             for candidate in restored.values():
+                target_hash = candidate.infohash
+                removed_local = None
                 for stream in list(item.blacklisted_streams):
-                    if stream.infohash == candidate.infohash:
+                    if stream.infohash == target_hash:
                         item.blacklisted_streams.remove(stream)
-                # Fresh episode-local rows preserve shared ranking and ownership.
-                if candidate not in item.streams:
-                    item.streams.append(candidate)
-                unblacklisted_count += 1
+                        if removed_local is None:
+                            removed_local = stream
+
+                stream_to_keep = (
+                    removed_local if removed_local is not None else candidate
+                )
+                added_to_streams = False
+                if target_hash not in existing_by_hash:
+                    item.streams.append(stream_to_keep)
+                    existing_by_hash[target_hash] = stream_to_keep
+                    added_to_streams = True
+
+                if removed_local is not None or added_to_streams:
+                    unblacklisted_count += 1
         else:
             for stream in list(item.blacklisted_streams):
                 MediaItem.unblacklist_stream(item, stream)

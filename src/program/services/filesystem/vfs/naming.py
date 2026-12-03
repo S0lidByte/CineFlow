@@ -523,20 +523,23 @@ class NamingService:
 
         parsed: dict[str, Any] | None = None
 
-        if (
-            isinstance(item.filesystem_entry, MediaEntry)
-            and not item.filesystem_entry.media_metadata
-        ):
-            original_filename = item.filesystem_entry.original_filename
+        if isinstance(item.filesystem_entry, MediaEntry):
+            media_meta = item.filesystem_entry.media_metadata
+            if media_meta and media_meta.episodes and len(media_meta.episodes) > 1:
+                episodes = list[int](sorted(media_meta.episodes))
+            else:
+                original_filename = item.filesystem_entry.original_filename
+                if original_filename:
+                    try:
+                        parsed = cast(dict[str, Any], parse_title(original_filename))
 
-            try:
-                parsed = cast(dict[str, Any], parse_title(original_filename))
-
-                if parsed.get("episodes") and len(parsed["episodes"]) > 1:
-                    episodes = list[int](sorted(parsed["episodes"]))
-            except Exception as e:
-                logger.warning(f"Failed to parse filename '{original_filename}': {e}")
-                parsed = None
+                        if parsed.get("episodes") and len(parsed["episodes"]) > 1:
+                            episodes = list[int](sorted(parsed["episodes"]))
+                    except Exception as e:
+                        logger.warning(
+                            f"Failed to parse filename '{original_filename}': {e}"
+                        )
+                        parsed = None
 
         # Get template from settings
         template = settings_manager.settings.filesystem.episode_file_template

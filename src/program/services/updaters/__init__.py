@@ -112,6 +112,7 @@ class Updater(Runner[None, BaseUpdater]):
 
             logger.debug(f"Updating {_item.log_string} at {len(all_vfs_paths)} path(s)")
 
+            item_refreshed = False
             for vfs_path in all_vfs_paths:
                 # Build absolute path to the file
                 abs_path = os.path.join(
@@ -120,13 +121,20 @@ class Updater(Runner[None, BaseUpdater]):
                 refresh_path = os.path.dirname(abs_path).replace("\\", "/")
 
                 # Refresh the path in all services (skip if already refreshed)
-                if refresh_path not in refreshed_paths:
-                    if self.refresh_path(refresh_path):
-                        refreshed_paths.add(refresh_path)
+                if refresh_path in refreshed_paths:
+                    item_refreshed = True
+                elif self.refresh_path(refresh_path):
+                    refreshed_paths.add(refresh_path)
+                    item_refreshed = True
 
-            _item.updated = True
-            processed_items += 1
-            logger.debug(f"Updated {_item.log_string}")
+            if item_refreshed:
+                _item.updated = True
+                processed_items += 1
+                logger.debug(f"Updated {_item.log_string}")
+            else:
+                logger.warning(
+                    f"Failed to refresh media servers for {_item.log_string}"
+                )
 
         if processed_items == 0:
             logger.debug(f"No refreshable VFS entries for {item.log_string}; skipping")
