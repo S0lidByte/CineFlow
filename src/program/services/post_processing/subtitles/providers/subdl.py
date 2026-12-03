@@ -112,18 +112,17 @@ def _zip_entry_matches_episode(
     if season is not None and season_nums and season not in season_nums:
         return 0
 
-    # Check standalone episode marker (E02, Ep02, Episode 2, or bare numeric stem 02.srt)
+    # Check standalone episode marker (E02, Ep02, Episode 2), basename first then full path;
+    # fall back to bare numeric stem (e.g. 02.srt) only if no explicit marker exists.
     ep_pattern = r"(?:^|[^a-z0-9])(?:e|ep|episode)[\s._-]*0*(\d+)(?:[^0-9]|$)"
-    ep_markers = [int(m.group(1)) for m in re.finditer(ep_pattern, norm)]
-    if not ep_markers:
-        stem_match = re.match(r"^0*(\d+)(?:[._\-\s].*)?\.srt$", norm)
-        if stem_match:
-            ep_markers = [int(stem_match.group(1))]
-    if not ep_markers:
-        ep_markers = [int(m.group(1)) for m in re.finditer(ep_pattern, full_norm)]
+    for target in (norm, full_norm):
+        ep_markers = [int(m.group(1)) for m in re.finditer(ep_pattern, target)]
+        if ep_markers:
+            return 2 if episode in ep_markers else 0
 
-    if ep_markers:
-        return 2 if episode in ep_markers else 0
+    stem_match = re.match(r"^0*(\d+)(?:[._\-\s].*)?\.srt$", norm)
+    if stem_match:
+        return 2 if int(stem_match.group(1)) == episode else 0
 
     return 1
 
@@ -137,14 +136,18 @@ def extract_srt_from_zip(
     """Extract the matching ``.srt`` file from a SubDL ZIP archive."""
     try:
         with zipfile.ZipFile(io.BytesIO(buffer)) as zf:
-            candidates = [
-                name
-                for name in zf.namelist()
-                if name.lower().endswith(".srt")
-                and not name.endswith("/")
-                and not name.startswith("__MACOSX/")
-                and not os.path.basename(name).startswith("._")
-            ]
+            candidates: list[str] = []
+            for name in zf.namelist():
+                norm_name = name.replace("\\", "/")
+                parts = [p for p in norm_name.split("/") if p]
+                if (
+                    norm_name.lower().endswith(".srt")
+                    and not norm_name.endswith("/")
+                    and "__MACOSX" not in parts
+                    and bool(parts)
+                    and not parts[-1].startswith("._")
+                ):
+                    candidates.append(name)
             if not candidates:
                 return None
 

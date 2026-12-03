@@ -666,3 +666,13 @@ def test_subdl_zip_extract_inspects_directory_episode_markers() -> None:
         }
     )
     assert extract_srt_from_zip(single_wrong, season=1, episode=2) is None
+
+    dir_ep_with_res_stem = _build_zip(
+        {
+            "Episode 02/1080p.srt": "1\n00:00:01,000 --> 00:00:02,000\nDir Episode Two\n",
+            "Episode 03/1080p.srt": "1\n00:00:01,000 --> 00:00:02,000\nDir Episode Three\n",
+        }
+    )
+    extracted_res = extract_srt_from_zip(dir_ep_with_res_stem, season=1, episode=2)
+    assert extracted_res is not None
+    assert "Dir Episode Two" in extracted_res
