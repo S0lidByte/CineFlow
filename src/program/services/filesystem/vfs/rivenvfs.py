@@ -1542,9 +1542,10 @@ class RivenVFS(pyfuse3.Operations):
                         item = item_map.get(item_id)
 
                         if not item:
-                            raise RuntimeError(
-                                f"Media item {item_id} disappeared during full sync"
+                            logger.warning(
+                                f"Media item {item_id} disappeared during full sync; skipping"
                             )
+                            continue
 
                         # Use add() to register the item (handles both media and subtitles)
                         if self.add(item):

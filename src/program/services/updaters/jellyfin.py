@@ -1,12 +1,8 @@
 """Jellyfin Updater module"""
 
 from loguru import logger
-from requests.exceptions import (
-    ConnectionError as RequestsConnectionError,
-)
-from requests.exceptions import (
-    Timeout as RequestsTimeout,
-)
+from requests.exceptions import ConnectionError as RequestsConnectionError
+from requests.exceptions import Timeout as RequestsTimeout
 
 from program.services.updaters.base import BaseUpdater
 from program.settings import settings_manager
@@ -69,8 +65,9 @@ class JellyfinUpdater(BaseUpdater):
         """
 
         try:
+            url = self.settings.url.rstrip("/")
             response = self.session.post(
-                f"{self.settings.url}/Library/Refresh",
+                f"{url}/Library/Refresh",
                 params={"api_key": self.settings.api_key},
             )
 
