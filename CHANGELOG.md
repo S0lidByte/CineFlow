@@ -26,6 +26,14 @@
 
 * **stream:** time a bounded provider read by item ID without exposing the saved link or refreshing it, honoring forced environment DSN overrides when no settings file exists.
 
+## [1.52.15](https://github.com/S0lidByte/CineFlow/compare/v1.52.14...v1.52.15) (2026-12-03)
+
+
+### Bug Fixes
+
+* **b11:** address CodeRabbit PR [#414](https://github.com/S0lidByte/CineFlow/issues/414) review findings ([#416](https://github.com/S0lidByte/CineFlow/issues/416)) ([2d17270](https://github.com/S0lidByte/CineFlow/commit/2d17270a3aaab3e02c85539bba9e3910f5dfe956))
+* **downloaders:** surface AllDebrid file errors, defer active RD polling, and apply manual overrides ([#414](https://github.com/S0lidByte/CineFlow/issues/414)) ([1b54fa7](https://github.com/S0lidByte/CineFlow/commit/1b54fa79507ef34e8ac54e995267e6c0b0e83ba7))
+
 ## [1.52.14](https://github.com/S0lidByte/CineFlow/compare/v1.52.13...v1.52.14) (2026-12-02)
 
 
