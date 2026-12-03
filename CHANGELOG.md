@@ -26,6 +26,15 @@
 
 * **stream:** time a bounded provider read by item ID without exposing the saved link or refreshing it, honoring forced environment DSN overrides when no settings file exists.
 
+## [1.52.16](https://github.com/S0lidByte/CineFlow/compare/v1.52.15...v1.52.16) (2026-12-03)
+
+
+### Bug Fixes
+
+* **items:** address CodeRabbit review feedback on refresh paths and retry count ([#421](https://github.com/S0lidByte/CineFlow/issues/421)) ([2017fa2](https://github.com/S0lidByte/CineFlow/commit/2017fa29aff514232233ecebb5aea73273aa8ef6))
+* **subtitles,vfs:** Batch B12 — OpenSubtitles VIP stub fallback, SubDL TV/ZIP/redaction/scoring, and VFS colon parsing ([#418](https://github.com/S0lidByte/CineFlow/issues/418)) ([1d9e267](https://github.com/S0lidByte/CineFlow/commit/1d9e267254c173b52ea75978b9197ff2164ade9d))
+* **vfs,updaters,items:** Batch B13a — VFS sync tolerance, updater refresh gating/URLs, multi-episode naming, and stream reset dedup ([#420](https://github.com/S0lidByte/CineFlow/issues/420)) ([b28b3a2](https://github.com/S0lidByte/CineFlow/commit/b28b3a20e4cb7e5e989065b82959aef40fc34a9c))
+
 ## [1.52.15](https://github.com/S0lidByte/CineFlow/compare/v1.52.14...v1.52.15) (2026-12-03)
 
 
