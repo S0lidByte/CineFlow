@@ -488,3 +488,181 @@ def test_rivenvfs_subtitle_read_supports_colons_in_parent_filename(tmp_path) -> 
                 assert exc_info.value.errno == errno.ENOENT
 
     trio.run(_run)
+
+
+def test_opensubtitles_preserves_complete_subtitle_with_vip_credit() -> None:
+    """Complete multi-cue SRT files mentioning OpenSubtitles VIP in credits must not be dropped."""
+    cues = "\n".join(
+        f"{i}\n00:00:{i:02d},000 --> 00:00:{i:02d},900\nLine {i}\n"
+        for i in range(1, 10)
+    )
+    full_srt = f"{cues}\n10\n00:01:00,000 --> 00:01:05,000\nSupport OpenSubtitles VIP\n"
+
+    provider = OpenSubtitlesProvider.__new__(OpenSubtitlesProvider)
+    provider.token = "tok"
+    provider._ensure_authenticated = MagicMock(return_value=True)
+    provider.server = MagicMock()
+    provider.server.DownloadSubtitles.return_value = {
+        "status": "200 OK",
+        "data": [{"idsubtitlefile": "888", "data": _compress_os_sub(full_srt)}],
+    }
+
+    item = SubtitleItem(
+        id="888",
+        language="eng",
+        filename="Movie.2024.srt",
+        download_count=10,
+        rating=5.0,
+        matched_by="imdbid",
+        movie_hash=None,
+        movie_name="Movie",
+        provider="opensubtitles",
+        score=2550.0,
+    )
+    result = provider.download_subtitle(item)
+    assert result is not None
+    assert "Support OpenSubtitles VIP" in result
+
+
+def test_subtitle_service_three_vip_notices_do_not_starve_subdl_fallback(
+    monkeypatch, tmp_path
+) -> None:
+    """3 OpenSubtitles VIP stubs must not exhaust the download budget before SubDL is tried."""
+    from types import SimpleNamespace
+
+    from sqlalchemy import create_engine, select
+    from sqlalchemy.orm import sessionmaker
+
+    from program.db.base_model import get_base_metadata
+    from program.media.item import Movie
+    from program.media.media_entry import MediaEntry
+    from program.media.subtitle_entry import SubtitleEntry
+    from program.services.post_processing.subtitles.subtitle import SubtitleService
+
+    db_file = tmp_path / "b12_budget.db"
+    engine = create_engine(f"sqlite:///{db_file}")
+    get_base_metadata().create_all(engine)
+    session_factory = sessionmaker(bind=engine, expire_on_commit=False)
+    try:
+        with session_factory() as session:
+            movie = Movie({"title": "Arrival", "year": 2016, "imdb_id": "tt2543164"})
+            movie.filesystem_entries.append(
+                MediaEntry(
+                    original_filename="Arrival.2016.1080p.WEB-DL.mkv",
+                    file_size=123456,
+                )
+            )
+            session.add(movie)
+            session.commit()
+
+            os_provider = OpenSubtitlesProvider.__new__(OpenSubtitlesProvider)
+            os_provider.token = "tok"
+            os_provider._ensure_authenticated = MagicMock(return_value=True)
+            os_provider.server = MagicMock()
+            os_provider.server.DownloadSubtitles.return_value = {
+                "status": "200 OK",
+                "data": [
+                    {
+                        "idsubtitlefile": "os-vip",
+                        "data": _compress_os_sub(
+                            "This subtitle is only available for OpenSubtitles VIP"
+                        ),
+                    }
+                ],
+            }
+            os_provider.search_subtitles = MagicMock(  # type: ignore[method-assign]
+                return_value=[
+                    SubtitleItem(
+                        id=f"os-vip-{idx}",
+                        language="eng",
+                        filename="Arrival.2016.1080p.WEB-DL.srt",
+                        download_count=500 - idx,
+                        rating=9.0,
+                        matched_by="tag",
+                        movie_hash=None,
+                        movie_name="Arrival",
+                        provider="opensubtitles",
+                        score=5000.0 - idx,
+                    )
+                    for idx in range(3)
+                ]
+            )
+
+            subdl_provider = MagicMock()
+            subdl_provider.name = "subdl"
+            subdl_provider.search_subtitles.return_value = [
+                SubtitleItem(
+                    id="/subtitle/arrival-fallback.zip",
+                    language="eng",
+                    filename="Arrival.2016.1080p.WEB-DL.srt",
+                    download_count=0,
+                    rating=0.0,
+                    matched_by="imdb",
+                    movie_hash=None,
+                    movie_name="Arrival",
+                    provider="subdl",
+                    score=3200.0,
+                )
+            ]
+            subdl_provider.download_subtitle.return_value = (
+                "1\n00:00:01,000 --> 00:00:03,000\nSubDL Fallback Worked\n"
+            )
+
+            svc = SubtitleService.__new__(SubtitleService)
+            svc.providers = [os_provider, subdl_provider]
+            svc._get_existing_subtitle = MagicMock(return_value=None)  # type: ignore[method-assign]
+
+            fake_riven = SimpleNamespace(
+                services=SimpleNamespace(filesystem=SimpleNamespace(riven_vfs=None))
+            )
+            monkeypatch.setattr("program.program.riven", fake_riven)
+
+            svc._fetch_subtitle_for_language(
+                item=movie,
+                language="eng",
+                video_path="/movies/Arrival.2016.mkv",
+                video_hash=None,
+                file_size=123456,
+                original_filename="Arrival.2016.1080p.WEB-DL.mkv",
+                search_tags=None,
+                imdb_id="tt2543164",
+                season=None,
+                episode=None,
+                tmdb_id=None,
+            )
+            session.commit()
+
+            stored = session.execute(select(SubtitleEntry)).scalars().all()
+            assert len(stored) == 1
+            assert "SubDL Fallback Worked" in (stored[0].content or "")
+    finally:
+        engine.dispose()
+
+
+def test_subdl_coerce_int_handles_unicode_superscript_safely() -> None:
+    """Unicode digit characters like superscript '2' must return None instead of crashing search."""
+    from program.services.post_processing.subtitles.providers.subdl import _coerce_int
+
+    assert _coerce_int("²") is None
+    assert _coerce_int(" 12 ") == 12
+    assert _coerce_int(True) is None
+
+
+def test_subdl_zip_extract_inspects_directory_episode_markers() -> None:
+    """Episode markers in parent ZIP directory names must disambiguate English.srt packs."""
+    pack = _build_zip(
+        {
+            "Show.S01E02/English.srt": "1\n00:00:01,000 --> 00:00:02,000\nDir Episode Two\n",
+            "Show.S01E03/English.srt": "1\n00:00:01,000 --> 00:00:02,000\nDir Episode Three\n",
+        }
+    )
+    extracted = extract_srt_from_zip(pack, season=1, episode=2)
+    assert extracted is not None
+    assert "Dir Episode Two" in extracted
+
+    single_wrong = _build_zip(
+        {
+            "Show.S01E01/English.srt": "1\n00:00:01,000 --> 00:00:02,000\nDir Episode One\n"
+        }
+    )
+    assert extract_srt_from_zip(single_wrong, season=1, episode=2) is None

@@ -56,7 +56,10 @@ def _coerce_int(value: Any) -> int | None:
     if isinstance(value, str):
         cleaned = value.strip()
         if cleaned.isdigit():
-            return int(cleaned)
+            try:
+                return int(cleaned)
+            except ValueError:
+                return None
     return None
 
 
@@ -82,46 +85,42 @@ def _zip_entry_matches_episode(
         1 = ambiguous (no recognizable episode marker in entry filename)
         0 = explicitly belongs to a different season or episode
     """
-    norm = os.path.basename(entry_name).lower()
+    full_norm = entry_name.replace("\\", "/").lower()
+    norm = os.path.basename(full_norm)
 
-    # Check explicit SxxEyy or Sxx x Eyy pairs across the entry path
-    se_pairs = [
-        (int(m.group(1)), int(m.group(2)))
-        for m in re.finditer(
-            r"(?:^|[^a-z0-9])s0*(\d+)[\s._-]*e0*(\d+)(?:[^0-9]|$)", norm
-        )
-    ] + [
-        (int(m.group(1)), int(m.group(2)))
-        for m in re.finditer(r"(?:^|[^0-9])0*(\d+)x0*(\d+)(?:[^0-9]|$)", norm)
-    ]
-    if se_pairs:
-        for s_num, e_num in se_pairs:
-            if e_num == episode and (season is None or s_num == season):
-                return 3
-        return 0
+    # Check explicit SxxEyy or Sxx x Eyy pairs (basename first, then full entry path)
+    se_pattern = r"(?:^|[^a-z0-9])s0*(\d+)[\s._-]*e0*(\d+)(?:[^0-9]|$)"
+    x_pattern = r"(?:^|[^0-9])0*(\d+)x0*(\d+)(?:[^0-9]|$)"
+    for target in (norm, full_norm):
+        se_pairs = [
+            (int(m.group(1)), int(m.group(2))) for m in re.finditer(se_pattern, target)
+        ] + [(int(m.group(1)), int(m.group(2))) for m in re.finditer(x_pattern, target)]
+        if se_pairs:
+            for s_num, e_num in se_pairs:
+                if e_num == episode and (season is None or s_num == season):
+                    return 3
+            return 0
 
     # Check standalone season marker without episode in pair; reject wrong season
     season_nums = [
         int(m.group(1))
         for m in re.finditer(
             r"(?:^|[^a-z0-9])(?:s|season)[\s._-]*0*(\d+)(?:[^0-9]|$)",
-            entry_name.lower(),
+            full_norm,
         )
     ]
     if season is not None and season_nums and season not in season_nums:
         return 0
 
     # Check standalone episode marker (E02, Ep02, Episode 2, or bare numeric stem 02.srt)
-    ep_markers = [
-        int(m.group(1))
-        for m in re.finditer(
-            r"(?:^|[^a-z0-9])(?:e|ep|episode)[\s._-]*0*(\d+)(?:[^0-9]|$)", norm
-        )
-    ]
+    ep_pattern = r"(?:^|[^a-z0-9])(?:e|ep|episode)[\s._-]*0*(\d+)(?:[^0-9]|$)"
+    ep_markers = [int(m.group(1)) for m in re.finditer(ep_pattern, norm)]
     if not ep_markers:
         stem_match = re.match(r"^0*(\d+)(?:[._\-\s].*)?\.srt$", norm)
         if stem_match:
             ep_markers = [int(stem_match.group(1))]
+    if not ep_markers:
+        ep_markers = [int(m.group(1)) for m in re.finditer(ep_pattern, full_norm)]
 
     if ep_markers:
         return 2 if episode in ep_markers else 0

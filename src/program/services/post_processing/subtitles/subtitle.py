@@ -526,16 +526,24 @@ class SubtitleService(AnalysisService[SubtitleConfig]):
         # Sort by score (highest first)
         accepted.sort(key=lambda x: x.score, reverse=True)
 
-        # Try to download the best subtitle
-        for subtitle_info in accepted[:3]:  # Try top 3 results
+        # Try to download the best subtitle (cap attempts per provider so
+        # VIP notices or errors from one provider cannot starve fallbacks)
+        provider_attempts: dict[str, int] = {}
+        for subtitle_info in accepted:
             try:
                 provider_name = subtitle_info.provider
+                if provider_attempts.get(provider_name, 0) >= 3:
+                    continue
                 provider = next(
                     (p for p in self.providers if p.name == provider_name), None
                 )
 
                 if not provider:
                     continue
+
+                provider_attempts[provider_name] = (
+                    provider_attempts.get(provider_name, 0) + 1
+                )
 
                 # Download subtitle content
                 content = provider.download_subtitle(subtitle_info)
