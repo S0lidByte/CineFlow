@@ -464,7 +464,10 @@ class OpenSubtitlesProvider(SubtitleProvider):
             content = self._decode_subtitle_content(decompressed_data)
 
             if content and "opensubtitles vip" in content.lower():
-                logger.debug("Received VIP-only content")
+                logger.warning(
+                    "OpenSubtitles returned VIP-only stub content; skipping candidate"
+                )
+                return None
 
             logger.debug("Downloaded subtitle successfully")
 
