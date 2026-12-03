@@ -330,3 +330,145 @@ async def test_reset_item_streams_episode_no_duplicate_stream_rows() -> None:
         assert verify_session.query(Stream).filter_by(infohash=infohash).count() == 1
 
     engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_blacklist_stream_joins_library_path_even_when_vfs_prefix_matches(
+    monkeypatch,
+) -> None:
+    """blacklist_stream must unconditionally join updater.library_path with VFS paths."""
+    from program.program import Program
+    from routers.secure.items import blacklist_stream
+
+    stream = SimpleNamespace(
+        id=56,
+        infohash="c" * 40,
+        raw_title="Show.S01E01.1080p.mkv",
+        parents=[],
+        blacklisted_parents=[],
+    )
+    media_entry = SimpleNamespace(
+        original_filename="Show.S01E01.1080p.mkv",
+        get_all_vfs_paths=MagicMock(
+            return_value=["/shows/Test Show/Season 01/Test Show - s01e01.mkv"]
+        ),
+    )
+    episode = MagicMock(spec=Episode)
+    episode.id = 43
+    episode.log_string = "Test Show S01E01"
+    episode.active_stream = stream
+    episode.streams = [stream]
+    episode.blacklisted_streams = []
+    episode.filesystem_entries = [media_entry]
+    episode.subtitles = []
+    episode.media_entry = media_entry
+    episode.parent = None
+
+    session = MagicMock()
+    session.execute.return_value.unique.return_value.scalar_one_or_none.return_value = (
+        episode
+    )
+    session.query.return_value.filter_by.return_value.first.return_value = None
+
+    @contextmanager
+    def _fake_db_session():
+        yield session
+
+    updater = MagicMock()
+    updater.library_path = "/shows"
+    program = MagicMock()
+    program.services.updater = updater
+    program.services.filesystem.riven_vfs = MagicMock()
+    program.em = MagicMock()
+
+    monkeypatch.setattr("routers.secure.items.db_session", _fake_db_session)
+    monkeypatch.setattr(
+        "routers.secure.items.apply_item_mutation",
+        lambda _prog, sess, target, fn, bubble_parents=True: fn(target, sess),
+    )
+    monkeypatch.setattr("routers.secure.items.di", {Program: program})
+    monkeypatch.setattr("program.media.item.object_session", lambda _obj: session)
+    monkeypatch.setattr("sqlalchemy.orm.object_session", lambda _obj: session)
+
+    await blacklist_stream(item_id=43, stream_id=56)
+
+    updater.refresh_path.assert_called_once_with("/shows/shows/Test Show/Season 01")
+    updater.empty_trash.assert_called_once_with("/shows/shows/Test Show/Season 01")
+
+
+@pytest.mark.asyncio
+async def test_reset_item_streams_episode_repeat_recovers_retry_without_duplicates() -> (
+    None
+):
+    """Repeated episode reset after a failed RetryItem enqueue must re-dispatch without dupes."""
+    from RTN import ParsedData, Torrent
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    import routers.secure.items as items_mod
+    from program.db.base_model import get_base_metadata
+    from program.media.stream import Stream
+    from program.program import Program
+
+    engine = create_engine("sqlite:///:memory:")
+    get_base_metadata().create_all(engine)
+    Session = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+
+    pack_hash = "b" * 40
+    with Session() as session:
+        show = Show({"title": "Retry Show", "year": 2025, "tvdb_id": "55556"})
+        season = Season({"number": 1})
+        ep = Episode({"number": 1})
+        ep.last_state = States.Indexed
+        show.seasons.append(season)
+        season.episodes.append(ep)
+
+        pd = ParsedData(
+            parsed_title="Retry Show", raw_title="Retry.Show.S01E01.1080p.WEB-DL"
+        )
+        torrent = Torrent(
+            raw_title="Retry.Show.S01E01.1080p.WEB-DL",
+            infohash=pack_hash,
+            data=pd,
+            fetch=True,
+            rank=100,
+            lev_ratio=1.0,
+        )
+        pack_stream = Stream(torrent)
+        session.add(show)
+        session.add(pack_stream)
+        session.flush()
+        season.blacklisted_streams.append(pack_stream)
+        session.commit()
+        ep_id = ep.id
+
+    @contextmanager
+    def sqlite_db_session():
+        s = Session()
+        try:
+            yield s
+        finally:
+            s.close()
+
+    orig_session = items_mod.db_session
+    items_mod.db_session = sqlite_db_session
+    program = MagicMock()
+    program.em = MagicMock()
+    # First enqueue fails; second enqueue succeeds
+    program.em.add_event.side_effect = [False, True]
+
+    try:
+        with patch("routers.secure.items.di", {Program: program}):
+            await items_mod.reset_item_streams(item_id=ep_id)
+            await items_mod.reset_item_streams(item_id=ep_id)
+    finally:
+        items_mod.db_session = orig_session
+
+    assert program.em.add_event.call_count == 2
+    with Session() as verify_session:
+        refreshed_ep = verify_session.get(Episode, ep_id)
+        assert refreshed_ep is not None
+        assert len(refreshed_ep.streams) == 1
+        assert refreshed_ep.streams[0].infohash == pack_hash
+
+    engine.dispose()

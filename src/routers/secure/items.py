@@ -1524,9 +1524,7 @@ async def blacklist_stream(
                         if not vfs_path:
                             continue
                         vfs_path_str = str(vfs_path)
-                        if library_path_str and not vfs_path_str.startswith(
-                            library_path_str
-                        ):
+                        if library_path_str:
                             abs_path = os.path.join(
                                 library_path_str, vfs_path_str.lstrip("/")
                             ).replace("\\", "/")
@@ -1755,14 +1753,10 @@ async def reset_item_streams(
                 stream_to_keep = (
                     removed_local if removed_local is not None else candidate
                 )
-                added_to_streams = False
                 if target_hash not in existing_by_hash:
                     item.streams.append(stream_to_keep)
                     existing_by_hash[target_hash] = stream_to_keep
-                    added_to_streams = True
-
-                if removed_local is not None or added_to_streams:
-                    unblacklisted_count += 1
+                unblacklisted_count += 1
         else:
             for stream in list(item.blacklisted_streams):
                 MediaItem.unblacklist_stream(item, stream)
