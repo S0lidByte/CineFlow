@@ -27,7 +27,12 @@ from program.services.streaming.exceptions.debrid_service_exception import (
     DebridServiceLinkUnavailable,
 )
 from program.settings import settings_manager
-from program.utils.request import CircuitBreakerOpen, SmartResponse, SmartSession
+from program.utils.request import (
+    CircuitBreakerOpen,
+    SmartResponse,
+    SmartSession,
+    TokenBucket,
+)
 
 from .shared import (
     DebridInfringingError,
@@ -221,9 +226,11 @@ class RealDebridAPI:
         )
         self.session.headers.update({"Authorization": f"Bearer {api_key}"})
 
-        # Isolated, burst-bounded session for high-volume torrent probing/selection
-        # so background downloader traffic leaves headroom for VFS unrestrict_link()
-        # and cannot trip the interactive playback circuit breaker.
+        # Isolated, burst-bounded session for high-volume torrent probing/selection.
+        # Shares the single 250 req/min account quota from self.session while
+        # reserving 25 burst tokens for interactive playback unrestrict_link() calls,
+        # and maintains an independent circuit breaker.
+        shared_account_limiter = self.session.limiters["api.real-debrid.com"]
         self.torrent_session = SmartSession(
             base_url=self.BASE_URL,
             rate_limits={
@@ -236,6 +243,13 @@ class RealDebridAPI:
             retries=3,
             backoff_factor=1.0,
             pace_retries=True,
+        )
+        self.torrent_session.limiters["api.real-debrid.com"] = TokenBucket(
+            rate=2.5,
+            capacity=5,
+            name="api.real-debrid.com:torrent",
+            parent=shared_account_limiter,
+            parent_min_reserve=25.0,
         )
         self.torrent_session.headers.update({"Authorization": f"Bearer {api_key}"})
 

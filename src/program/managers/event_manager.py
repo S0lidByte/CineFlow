@@ -122,6 +122,20 @@ class EventManager:
                 service_executor.executor.shutdown(wait=wait, cancel_futures=True)
             self._executors.clear()
 
+    def shutdown_service_executor(self, service_name: str, wait: bool = True) -> None:
+        """Shut down and remove a single service executor if active."""
+        with self.mutex:
+            remaining: list[ServiceExecutor] = []
+            for service_executor in self._executors:
+                if service_executor.service_name == service_name:
+                    logger.debug(
+                        f"Shutting down executor for {service_executor.service_name}"
+                    )
+                    service_executor.executor.shutdown(wait=wait, cancel_futures=True)
+                else:
+                    remaining.append(service_executor)
+            self._executors = remaining
+
     def _process_future(self, future_with_event: FutureWithEvent, service: Service):
         """
         Processes the result of a future once it is completed.
