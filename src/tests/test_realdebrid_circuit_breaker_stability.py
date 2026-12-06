@@ -179,8 +179,17 @@ def test_realdebrid_api_bounds_burst_capacity_and_isolates_torrent_session():
         assert torrent_session._pace_retries is True
 
         limiter = torrent_session.limiters["api.real-debrid.com"]
+        shared_limiter = api.session.limiters["api.real-debrid.com"]
         assert limiter.capacity <= 10
         assert limiter.rate < 4.2
+        assert limiter._parent is shared_limiter
+        assert limiter._parent_min_reserve >= 20.0
+
+        # Shared account quota must never exceed 250/min combined: torrent_session stops
+        # when shared_limiter drops below its reserve, while interactive session proceeds.
+        shared_limiter.tokens = limiter._parent_min_reserve
+        assert limiter.wait(tokens=1, deadline=limiter.last_refill + 0.001) is False
+        assert shared_limiter.wait(tokens=1) is True
 
         # Tripping background torrent probing breaker must not block unrestrict_link
         bg_breaker = torrent_session.breakers["api.real-debrid.com"]

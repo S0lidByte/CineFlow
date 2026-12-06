@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import json
 import random
 import ssl
@@ -29,7 +31,14 @@ class TokenBucket:
         last_refill (float): Timestamp of last refill (monotonic seconds).
     """
 
-    def __init__(self, rate: float, capacity: float, name: str | None = None):
+    def __init__(
+        self,
+        rate: float,
+        capacity: float,
+        name: str | None = None,
+        parent: TokenBucket | None = None,
+        parent_min_reserve: float = 0.0,
+    ):
         """Initialize the token bucket."""
 
         self.name = name
@@ -38,6 +47,8 @@ class TokenBucket:
         self.tokens: float = float(capacity)
         self.last_refill: float = time.monotonic()
         self._blocked_until: float = 0.0
+        self._parent = parent
+        self._parent_min_reserve = max(0.0, float(parent_min_reserve))
         self._lock = threading.Lock()
 
     def _refill(self, now: float | None = None) -> None:
@@ -108,16 +119,39 @@ class TokenBucket:
         self,
         tokens: int = 1,
         deadline: float | None = None,
+        reserve: float = 0.0,
     ) -> bool:
         """
-        Block until enough tokens are available, or until deadline expires. Uses precise sleep based on
-        deficit/rate, releasing the lock during sleep so other threads can progress.
+        Block until enough tokens are available (respecting optional reserve and parent
+        shared quota), or until deadline expires. Uses precise sleep based on deficit/rate,
+        releasing the lock during sleep so other threads can progress.
 
         Returns:
             True if tokens were acquired, False if deadline expired.
         """
 
+        if self._parent is not None:
+            if not self._parent.wait(
+                tokens=tokens,
+                deadline=deadline,
+                reserve=self._parent_min_reserve,
+            ):
+                return False
+            if not self._wait_local(tokens=tokens, deadline=deadline, reserve=reserve):
+                self._parent.refund(tokens)
+                return False
+            return True
+
+        return self._wait_local(tokens=tokens, deadline=deadline, reserve=reserve)
+
+    def _wait_local(
+        self,
+        tokens: int = 1,
+        deadline: float | None = None,
+        reserve: float = 0.0,
+    ) -> bool:
         need = float(tokens)
+        required_floor = max(0.0, float(reserve)) + need
 
         while True:
             with self._lock:
@@ -131,12 +165,12 @@ class TokenBucket:
                     self._refill(now)
 
                     # Tolerance of 1e-9 absorbs float rounding noise (e.g. 0.9999999999999432 vs 1.0)
-                    if self.tokens >= need - 1e-9:
+                    if self.tokens >= required_floor - 1e-9:
                         self.tokens = max(0.0, self.tokens - need)
                         return True
 
-                    # Compute exact time to wait for next available tokens
-                    deficit = max(0.0, need - self.tokens)
+                    # Compute exact time to wait for next available tokens above reserve
+                    deficit = max(0.0, required_floor - self.tokens)
                     sleep_for = deficit / self.rate if self.rate > 0 else 0.05
                     # Ensure minimum sleep duration to prevent sub-microsecond busy-wait loops from float rounding
                     sleep_for = max(sleep_for, 0.001)
@@ -152,7 +186,7 @@ class TokenBucket:
                         "Rate limit sleep: host={} sleep={:.3f}s deficit={:.3f} rate={:.3f} tokens={:.3f}/{:.0f}",
                         self.name,
                         sleep_for,
-                        max(0.0, need - self.tokens),
+                        max(0.0, required_floor - self.tokens),
                         self.rate,
                         self.tokens,
                         self.capacity,
@@ -166,7 +200,7 @@ class TokenBucket:
                     if now < self._blocked_until:
                         return False
                     self._refill(now)
-                    if self.tokens >= need - 1e-9:
+                    if self.tokens >= required_floor - 1e-9:
                         self.tokens = max(0.0, self.tokens - need)
                         return True
                     return False

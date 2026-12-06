@@ -186,6 +186,12 @@ class Program(threading.Thread):
 
             if previous and remount_filesystem:
                 try:
+                    shutdown_svc = getattr(self.em, "shutdown_service_executor", None)
+                    if callable(shutdown_svc):
+                        shutdown_svc("Downloader", wait=True)
+                except Exception:
+                    logger.exception("Failed to drain Downloader jobs before remount")
+                try:
                     previous.filesystem.close()
                 except Exception:
                     logger.exception("Failed to close previous filesystem service")
@@ -686,6 +692,7 @@ class Program(threading.Thread):
         self.initialized = False
         self.outbox_dispatcher.stop()
         self.scheduler_manager.stop()
+        self.em.shutdown(wait=True)
 
         if self.services:
             self.services.filesystem.close()
@@ -693,7 +700,6 @@ class Program(threading.Thread):
             if callable(close_dl):
                 close_dl()
 
-        self.em.shutdown(wait=False)
         logger.log("PROGRAM", "Riven has been stopped.")
 
 
