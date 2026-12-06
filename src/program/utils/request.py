@@ -37,6 +37,7 @@ class TokenBucket:
         self.capacity: float = float(capacity)
         self.tokens: float = float(capacity)
         self.last_refill: float = time.monotonic()
+        self._blocked_until: float = 0.0
         self._lock = threading.Lock()
 
     def _refill(self, now: float | None = None) -> None:
@@ -45,7 +46,11 @@ class TokenBucket:
         if now is None:
             now = time.monotonic()
 
-        elapsed = now - self.last_refill
+        if now <= self._blocked_until:
+            return
+
+        effective_start = max(self.last_refill, self._blocked_until)
+        elapsed = now - effective_start
 
         if elapsed <= 0:
             return
@@ -53,13 +58,31 @@ class TokenBucket:
         self.tokens = min(self.capacity, self.tokens + elapsed * self.rate)
         self.last_refill = now
 
+    def penalize(self, delay_seconds: float) -> None:
+        """Drain burst tokens and pause token issuance after an upstream 429."""
+        delay = max(0.0, float(delay_seconds))
+
+        with self._lock:
+            now = time.monotonic()
+            if delay > 0.0:
+                blocked_until = now + delay
+                self._blocked_until = max(self._blocked_until, blocked_until)
+                self.last_refill = max(self.last_refill, self._blocked_until)
+            else:
+                self.last_refill = max(self.last_refill, now)
+            self.tokens = 0.0
+
     def consume(self, tokens: int = 1) -> bool:
         """Attempt to consume tokens atomically; returns True if successful."""
 
         need = float(tokens)
 
         with self._lock:
-            self._refill()
+            now = time.monotonic()
+            if now < self._blocked_until:
+                return False
+
+            self._refill(now)
 
             if self.tokens >= need:
                 self.tokens -= need
@@ -75,7 +98,10 @@ class TokenBucket:
             return
 
         with self._lock:
-            self._refill()
+            now = time.monotonic()
+            if now < self._blocked_until:
+                return
+            self._refill(now)
             self.tokens = min(self.capacity, self.tokens + amount)
 
     def wait(
@@ -99,18 +125,21 @@ class TokenBucket:
                 if deadline is not None and now >= deadline:
                     return False
 
-                self._refill(now)
+                if now < self._blocked_until:
+                    sleep_for = self._blocked_until - now
+                else:
+                    self._refill(now)
 
-                # Tolerance of 1e-9 absorbs float rounding noise (e.g. 0.9999999999999432 vs 1.0)
-                if self.tokens >= need - 1e-9:
-                    self.tokens = max(0.0, self.tokens - need)
-                    return True
+                    # Tolerance of 1e-9 absorbs float rounding noise (e.g. 0.9999999999999432 vs 1.0)
+                    if self.tokens >= need - 1e-9:
+                        self.tokens = max(0.0, self.tokens - need)
+                        return True
 
-                # Compute exact time to wait for next available tokens
-                deficit = max(0.0, need - self.tokens)
-                sleep_for = deficit / self.rate if self.rate > 0 else 0.05
-                # Ensure minimum sleep duration to prevent sub-microsecond busy-wait loops from float rounding
-                sleep_for = max(sleep_for, 0.001)
+                    # Compute exact time to wait for next available tokens
+                    deficit = max(0.0, need - self.tokens)
+                    sleep_for = deficit / self.rate if self.rate > 0 else 0.05
+                    # Ensure minimum sleep duration to prevent sub-microsecond busy-wait loops from float rounding
+                    sleep_for = max(sleep_for, 0.001)
 
                 if deadline is not None:
                     remaining = deadline - now
@@ -123,7 +152,7 @@ class TokenBucket:
                         "Rate limit sleep: host={} sleep={:.3f}s deficit={:.3f} rate={:.3f} tokens={:.3f}/{:.0f}",
                         self.name,
                         sleep_for,
-                        deficit,
+                        max(0.0, need - self.tokens),
                         self.rate,
                         self.tokens,
                         self.capacity,
@@ -134,9 +163,11 @@ class TokenBucket:
             if deadline is not None and time.monotonic() >= deadline:
                 with self._lock:
                     now = time.monotonic()
+                    if now < self._blocked_until:
+                        return False
                     self._refill(now)
-                    if self.tokens >= need:
-                        self.tokens -= need
+                    if self.tokens >= need - 1e-9:
+                        self.tokens = max(0.0, self.tokens - need)
                         return True
                     return False
 
@@ -165,9 +196,15 @@ class CircuitBreaker:
         failure_threshold: int = 5,
         recovery_time: int = 30,
         name: str = "unknown",
+        failure_window: float | None = None,
     ):
         self.failure_threshold = failure_threshold
         self.recovery_time = recovery_time
+        self.failure_window = (
+            float(failure_window)
+            if failure_window is not None
+            else max(60.0, float(recovery_time) * 2.0)
+        )
         self.failures = 0
         self.last_failure_time: float | None = None
         self.state = "CLOSED"
@@ -175,6 +212,7 @@ class CircuitBreaker:
         self._lock = threading.Lock()
         self._generation = 0
         self._probe_active = False
+        self._closed_successes = 0
 
     def check_available(self) -> None:
         """Fail fast for unavailable states without reserving a probe permit."""
@@ -245,6 +283,7 @@ class CircuitBreaker:
         opened = False
         reset = False
         with self._lock:
+            now = time.monotonic()
             if permit is not None:
                 generation, is_probe = permit
                 if generation != self._generation:
@@ -258,31 +297,28 @@ class CircuitBreaker:
                         reset = True
                     else:
                         self.failures = max(self.failure_threshold, self.failures + 1)
-                        self.last_failure_time = time.monotonic()
+                        self.last_failure_time = now
+                        self._closed_successes = 0
                         self.state = "OPEN"
                         self._generation += 1
                         opened = True
                 elif self.state != "CLOSED":
                     return
-                elif not success:
-                    self.failures += 1
-                    self.last_failure_time = time.monotonic()
-                    if self.failures >= self.failure_threshold:
-                        self.state = "OPEN"
-                        self._generation += 1
-                        opened = True
                 else:
-                    # Preserve the prior CLOSED-state behavior: a success does not
-                    # erase failures recorded by other concurrent requests.
-                    return
+                    opened = self._record_closed_outcome_locked(success, now)
             elif success:
                 # Preserve legacy direct-call behavior for callers without permits.
                 if self.state in ("HALF_OPEN", "OPEN"):
                     self._reset_locked()
                     reset = True
+                elif self.state == "CLOSED":
+                    self._record_closed_outcome_locked(True, now)
+            elif self.state == "CLOSED":
+                opened = self._record_closed_outcome_locked(False, now)
             else:
                 self.failures += 1
-                self.last_failure_time = time.monotonic()
+                self.last_failure_time = now
+                self._closed_successes = 0
                 if self.failures >= self.failure_threshold:
                     self.state = "OPEN"
                     self._generation += 1
@@ -293,11 +329,45 @@ class CircuitBreaker:
         elif reset:
             logger.info(f"Circuit breaker reset to CLOSED for {self.name}")
 
+    def _record_closed_outcome_locked(self, success: bool, now: float) -> bool:
+        """Update CLOSED failure window/streak counters. Caller must hold _lock."""
+        if not success:
+            if (
+                self.last_failure_time is not None
+                and (now - self.last_failure_time) > self.failure_window
+            ):
+                self.failures = 0
+            self._closed_successes = 0
+            self.failures += 1
+            self.last_failure_time = now
+            if self.failures >= self.failure_threshold:
+                self.state = "OPEN"
+                self._generation += 1
+                return True
+            return False
+
+        if self.failures > 0:
+            if (
+                self.last_failure_time is not None
+                and (now - self.last_failure_time) > self.failure_window
+            ):
+                self.failures = 0
+                self.last_failure_time = None
+                self._closed_successes = 0
+            else:
+                self._closed_successes += 1
+                if self._closed_successes >= self.failure_threshold:
+                    self.failures = 0
+                    self.last_failure_time = None
+                    self._closed_successes = 0
+        return False
+
     def _reset_locked(self) -> None:
         self.failures = 0
         self.state = "CLOSED"
         self.last_failure_time = None
         self._probe_active = False
+        self._closed_successes = 0
         self._generation += 1
 
 
@@ -454,6 +524,7 @@ class SmartSession:
         proxies: dict[str, str] | None = None,
         retries: int = 3,
         backoff_factor: float = 0.3,
+        pace_retries: bool = False,
     ):
         """
         Initialize SmartSession.
@@ -515,6 +586,7 @@ class SmartSession:
         self.breakers = dict[str, CircuitBreaker]()
         self.retries = int(retries)
         self.backoff_factor = float(backoff_factor)
+        self._pace_retries = bool(pace_retries)
 
         # requests-compatible attributes that callers may set
         self.proxies = proxies or {}
@@ -692,6 +764,15 @@ class SmartSession:
 
             while True:
                 attempt += 1
+                if attempt > 1 and self._pace_retries and limiter is not None:
+                    if operation_deadline is not None:
+                        if not limiter.wait(deadline=operation_deadline):
+                            finish(False)
+                            raise OperationDeadlineExceeded(
+                                f"Operation deadline exceeded waiting for retry rate limiter token for {domain}"
+                            )
+                    else:
+                        limiter.wait()
 
                 if operation_deadline is not None:
                     remaining_time = operation_deadline - time.monotonic()
@@ -760,6 +841,8 @@ class SmartSession:
                     # Retry on status codes
                     if hx_resp.status_code == 429 or 500 <= hx_resp.status_code < 600:
                         delay = self._compute_retry_delay(hx_resp, attempt)
+                        if hx_resp.status_code == 429 and limiter is not None:
+                            limiter.penalize(delay)
 
                         if attempt <= self.retries:
                             try:
