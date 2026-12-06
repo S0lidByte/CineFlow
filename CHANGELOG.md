@@ -26,6 +26,14 @@
 
 * **stream:** time a bounded provider read by item ID without exposing the saved link or refreshing it, honoring forced environment DSN overrides when no settings file exists.
 
+## [1.52.17](https://github.com/S0lidByte/CineFlow/compare/v1.52.16...v1.52.17) (2026-12-06)
+
+
+### Bug Fixes
+
+* **realdebrid,program:** share RD 250/min quota and drain EventManager before client close ([#424](https://github.com/S0lidByte/CineFlow/issues/424)) ([b39f61e](https://github.com/S0lidByte/CineFlow/commit/b39f61ee30dc32bb0af1fbf141e4378f24d7efd1))
+* **realdebrid,request:** bound torrent probe bursts, pace 429 retries, and stabilize circuit breaker ([#422](https://github.com/S0lidByte/CineFlow/issues/422)) ([458dbdd](https://github.com/S0lidByte/CineFlow/commit/458dbdd06fe972556533d4e32cff944f4ebfa29d))
+
 ## [1.52.16](https://github.com/S0lidByte/CineFlow/compare/v1.52.15...v1.52.16) (2026-12-03)
 
 
