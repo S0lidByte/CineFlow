@@ -5,7 +5,7 @@ import time
 # Trigger release-please re-evaluation
 from datetime import datetime
 from enum import IntEnum
-from typing import Any, Literal, cast
+from typing import Any, Literal, Self, cast
 
 from loguru import logger
 from pydantic import BaseModel, ConfigDict
@@ -209,7 +209,7 @@ class RealDebridAPI:
         self.session = SmartSession(
             base_url=self.BASE_URL,
             rate_limits={
-                # 250 req/min ~= 4.17 rps with capacity 250
+                # 250 req/min ~= 4.17 rps with capacity 250 (interactive/VFS/user session)
                 "api.real-debrid.com": {
                     "rate": 250 / 60,
                     "capacity": 250,
@@ -220,6 +220,35 @@ class RealDebridAPI:
             backoff_factor=0.5,
         )
         self.session.headers.update({"Authorization": f"Bearer {api_key}"})
+
+        # Isolated, burst-bounded session for high-volume torrent probing/selection
+        # so background downloader traffic leaves headroom for VFS unrestrict_link()
+        # and cannot trip the interactive playback circuit breaker.
+        self.torrent_session = SmartSession(
+            base_url=self.BASE_URL,
+            rate_limits={
+                "api.real-debrid.com": {
+                    "rate": 2.5,
+                    "capacity": 5,
+                },
+            },
+            proxies=proxies,
+            retries=3,
+            backoff_factor=1.0,
+            pace_retries=True,
+        )
+        self.torrent_session.headers.update({"Authorization": f"Bearer {api_key}"})
+
+    def close(self) -> None:
+        """Close underlying Real-Debrid HTTP sessions cleanly."""
+        self.session.close()
+        self.torrent_session.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
+        self.close()
 
 
 class RealDebridDownloader(DownloaderBase):
@@ -238,6 +267,18 @@ class RealDebridDownloader(DownloaderBase):
         self.api: RealDebridAPI | None = None
         self.initialized = self.validate()
 
+    def close(self) -> None:
+        """Close the active Real-Debrid API client sessions if initialized."""
+        if self.api is not None:
+            close_fn = getattr(self.api, "close", None)
+            if callable(close_fn):
+                close_fn()
+            else:
+                sess = getattr(self.api, "session", None)
+                if sess is not None and callable(getattr(sess, "close", None)):
+                    sess.close()
+            self.api = None
+
     def validate(self) -> bool:
         """
         Validate settings and current premium status.
@@ -246,12 +287,26 @@ class RealDebridDownloader(DownloaderBase):
             True if ready, else False.
         """
         if not self._validate_settings():
+            self.close()
             return False
 
+        self.close()
         proxy_url = self.PROXY_URL or None
         self.api = RealDebridAPI(api_key=self.settings.api_key, proxy_url=proxy_url)
 
-        return self._validate_premium()
+        if not self._validate_premium():
+            self.close()
+            return False
+
+        return True
+
+    def _torrent_session(self) -> SmartSession:
+        """Return the dedicated burst-bounded torrent session when available."""
+        assert self.api
+        torrent_session = getattr(self.api, "torrent_session", None)
+        if isinstance(torrent_session, SmartSession):
+            return torrent_session
+        return self.api.session
 
     def _validate_settings(self) -> bool:
         """
@@ -538,7 +593,9 @@ class RealDebridDownloader(DownloaderBase):
             clean_hash = infohash.strip().lower()
             magnet = f"magnet:?xt=urn:btih:{clean_hash}"
 
-        response = self.api.session.post("torrents/addMagnet", data={"magnet": magnet})
+        response = self._torrent_session().post(
+            "torrents/addMagnet", data={"magnet": magnet}
+        )
         self._maybe_backoff(response)
 
         if not response.ok:
@@ -574,7 +631,7 @@ class RealDebridDownloader(DownloaderBase):
         assert self.api
 
         selection = ",".join(str(x) for x in file_ids) if file_ids else "all"
-        response = self.api.session.post(
+        response = self._torrent_session().post(
             f"torrents/selectFiles/{torrent_id}",
             data={"files": selection},
         )
@@ -590,7 +647,7 @@ class RealDebridDownloader(DownloaderBase):
 
         assert self.api
 
-        response = self.api.session.get(f"torrents/info/{torrent_id}")
+        response = self._torrent_session().get(f"torrents/info/{torrent_id}")
         self._maybe_backoff(response)
 
         if not response.ok:
@@ -669,7 +726,7 @@ class RealDebridDownloader(DownloaderBase):
 
         assert self.api
 
-        response = self.api.session.delete(f"torrents/delete/{torrent_id}")
+        response = self._torrent_session().delete(f"torrents/delete/{torrent_id}")
         self._maybe_backoff(response)
 
         if not response.ok:

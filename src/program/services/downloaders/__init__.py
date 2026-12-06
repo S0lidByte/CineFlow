@@ -1,4 +1,6 @@
+import random
 import re
+import threading
 from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime, timedelta
 
@@ -74,6 +76,7 @@ class Downloader(Runner[None, DownloaderBase]):
 
         # Track per-service cooldowns when circuit breaker is open
         self._service_cooldowns = dict[str, datetime]()
+        self._cooldown_lock = threading.Lock()
         # Execution-local stream candidate exclusion cache: maps item key -> set of infohashes
         # that failed non-permanently in this evaluation cycle, avoiding mutating the persistent
         # SQLAlchemy relationship (item.streams) across database transactions.
@@ -81,6 +84,20 @@ class Downloader(Runner[None, DownloaderBase]):
         self.subtitles_enabled = (
             settings_manager.settings.post_processing.subtitle.enabled
         )
+
+    def _get_cooldown_lock(self) -> threading.Lock:
+        lock = getattr(self, "_cooldown_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._cooldown_lock = lock
+        return lock
+
+    def close(self) -> None:
+        """Close all registered downloader service clients."""
+        for service in getattr(self, "services", {}).values():
+            close_fn = getattr(service, "close", None)
+            if callable(close_fn):
+                close_fn()
 
     def _get_item_key(self, item: MediaItem) -> int:
         return item.id if getattr(item, "id", None) is not None else id(item)
@@ -107,16 +124,22 @@ class Downloader(Runner[None, DownloaderBase]):
         # Check if all services are in cooldown due to circuit breaker
         now = datetime.now()
 
+        with self._get_cooldown_lock():
+            cooldown_snapshot = dict(self._service_cooldowns)
+
         available_services = [
             service
             for service in self.initialized_services
-            if service.key not in self._service_cooldowns
-            or self._service_cooldowns[service.key] <= now
+            if service.key not in cooldown_snapshot
+            or cooldown_snapshot[service.key] <= now
         ]
 
         if not available_services:
             # All services are in cooldown, reschedule for the earliest available time
-            next_attempt = min(self._service_cooldowns.values())
+            next_attempt = min(
+                cooldown_snapshot.values(),
+                default=now + timedelta(seconds=1),
+            )
 
             logger.warning(
                 f"All downloader services in cooldown for {item.log_string} ({item.id}), rescheduling for {next_attempt.strftime('%m/%d/%y %H:%M:%S')}"
@@ -159,10 +182,9 @@ class Downloader(Runner[None, DownloaderBase]):
                 stream_infringing_rejections: list[Exception] = []
 
                 for service in available_services:
-                    if (
-                        service.key in self._service_cooldowns
-                        and self._service_cooldowns[service.key] > datetime.now()
-                    ):
+                    with self._get_cooldown_lock():
+                        cooldown_until = self._service_cooldowns.get(service.key)
+                    if cooldown_until is not None and cooldown_until > datetime.now():
                         continue
 
                     logger.debug(
@@ -210,14 +232,18 @@ class Downloader(Runner[None, DownloaderBase]):
                                 f"No valid files found for {item.log_string} ({item.id})"
                             )
                     except CircuitBreakerOpen as e:
-                        # This specific service hit circuit breaker, set cooldown and try next service
+                        # This specific service hit circuit breaker, set cooldown with slight jitter
+                        # to desynchronize queued items, and try next service
                         cooldown_seconds = (
-                            e.retry_after_seconds if e.retry_after_seconds else 60
-                        )
+                            e.retry_after_seconds
+                            if e.retry_after_seconds is not None
+                            else 60
+                        ) + random.uniform(0.0, 3.5)
                         cooldown_duration = timedelta(seconds=cooldown_seconds)
-                        self._service_cooldowns[service.key] = (
-                            datetime.now() + cooldown_duration
-                        )
+                        with self._get_cooldown_lock():
+                            self._service_cooldowns[service.key] = (
+                                datetime.now() + cooldown_duration
+                            )
                         logger.opt(colors=True).warning(
                             "Circuit breaker <fg #FBBF24>OPEN</fg #FBBF24> for {}, trying next service for stream {}",
                             service.key,
@@ -394,9 +420,11 @@ class Downloader(Runner[None, DownloaderBase]):
                     break
 
                 # If all services hit circuit breaker, stop trying more streams
+                now_cb = datetime.now()
+                with self._get_cooldown_lock():
+                    cooldown_snapshot = dict(self._service_cooldowns)
                 if hit_circuit_breaker and not any(
-                    s.key not in self._service_cooldowns
-                    or self._service_cooldowns[s.key] <= datetime.now()
+                    s.key not in cooldown_snapshot or cooldown_snapshot[s.key] <= now_cb
                     for s in self.initialized_services
                 ):
                     break
@@ -410,7 +438,11 @@ class Downloader(Runner[None, DownloaderBase]):
             # Check if we hit circuit breaker in single-provider mode
             if hit_circuit_breaker and len(self.initialized_services) == 1:
                 # Reschedule for after cooldown instead of failing
-                next_attempt = min(self._service_cooldowns.values())
+                with self._get_cooldown_lock():
+                    next_attempt = min(
+                        self._service_cooldowns.values(),
+                        default=datetime.now() + timedelta(seconds=1),
+                    )
 
                 logger.warning(
                     f"Single provider hit circuit breaker for {item.log_string} ({item.id}), rescheduling for {next_attempt.strftime('%m/%d/%y %H:%M:%S')}"
@@ -454,7 +486,8 @@ class Downloader(Runner[None, DownloaderBase]):
             # A provider succeeding does not reset cooldowns for other providers.
             # Expired entries are ignored when available_services is computed.
             if successful_service is not None:
-                self._service_cooldowns.pop(successful_service.key, None)
+                with self._get_cooldown_lock():
+                    self._service_cooldowns.pop(successful_service.key, None)
 
             yield RunnerResult(media_items=[item])
 

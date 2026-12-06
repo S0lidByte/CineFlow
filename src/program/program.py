@@ -189,6 +189,12 @@ class Program(threading.Thread):
                     previous.filesystem.close()
                 except Exception:
                     logger.exception("Failed to close previous filesystem service")
+                try:
+                    close_dl = getattr(previous.downloader, "close", None)
+                    if callable(close_dl):
+                        close_dl()
+                except Exception:
+                    logger.exception("Failed to close previous downloader service")
             elif previous and not remount_filesystem:
                 logger.debug(
                     "Skipping VFS remount; changed settings keys do not affect "
@@ -683,6 +689,9 @@ class Program(threading.Thread):
 
         if self.services:
             self.services.filesystem.close()
+            close_dl = getattr(self.services.downloader, "close", None)
+            if callable(close_dl):
+                close_dl()
 
         self.em.shutdown(wait=False)
         logger.log("PROGRAM", "Riven has been stopped.")
