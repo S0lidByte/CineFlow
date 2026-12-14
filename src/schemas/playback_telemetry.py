@@ -8,6 +8,24 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 
+class CacheTierLimit(BaseModel):
+    """Budget resolved at the last VFS mount, not current occupancy."""
+
+    tier: Literal["warm", "hot"]
+    is_tmpfs: bool
+    configured_bytes: int
+    effective_bytes: int
+    limited_by: str | None = None
+
+
+class PrefetchWindow(BaseModel):
+    """Adaptive target (initially the configured fallback), not downloaded data."""
+
+    chunk_size_bytes: int
+    configured_chunks: int
+    window_chunks: int
+
+
 class StreamSessionMetric(BaseModel):
     """Real-time metric snapshot for an active VFS or HTTP media stream."""
 
@@ -62,18 +80,19 @@ class StreamSessionMetric(BaseModel):
         ge=0,
         description="Count of failed or abandoned speculative prefetch attempts",
     )
+    prefetch: PrefetchWindow | None = None
     parallel_prefetch_workers: int = Field(
         1, ge=1, description="Configured parallel prefetch worker count for this stream"
     )
     current_throughput_mbps: float = Field(
         0.0,
         ge=0.0,
-        description="Instantaneous network transfer rate in megabytes per second (MB/s) over rolling window",
+        description="Rolling rate delivered to the reader (MiB/s; legacy field name)",
     )
     upstream_throughput_mbps: float = Field(
         0.0,
         ge=0.0,
-        description="Instantaneous upstream CDN download throughput in megabytes per second (MB/s) over rolling window",
+        description="Rolling upstream CDN download rate (MiB/s; legacy field name)",
     )
     started_at: datetime = Field(
         ..., description="Timestamp when stream session commenced"
@@ -133,6 +152,7 @@ class AggregatePlaybackMetrics(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
+    cache_limits: list[CacheTierLimit] = Field(default_factory=list)
     active_streams_count: int = Field(
         0, ge=0, description="Number of currently active media streams"
     )
@@ -160,12 +180,12 @@ class AggregatePlaybackMetrics(BaseModel):
     current_total_throughput_mbps: float = Field(
         0.0,
         ge=0.0,
-        description="Total aggregate network transfer throughput across all active streams (MB/s)",
+        description="Total rate delivered to active readers (MiB/s; legacy field name)",
     )
     current_total_upstream_throughput_mbps: float = Field(
         0.0,
         ge=0.0,
-        description="Total aggregate upstream CDN download throughput across all active streams (MB/s)",
+        description="Total upstream CDN download rate (MiB/s; legacy field name)",
     )
     cached_chunks_in_memory: int = Field(
         0, ge=0, description="Current number of chunks in memory LRU cache"

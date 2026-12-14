@@ -385,6 +385,7 @@ class RivenVFS(pyfuse3.Operations):
 
         hot_dir = self.fs.cache_hot_dir
         hot_max_bytes = 0
+        hot_sizing = None
         if hot_dir is not None:
             hot_dir = Path(hot_dir)
             try:
@@ -435,6 +436,15 @@ class RivenVFS(pyfuse3.Operations):
                 warm_min_free_mb=self.fs.warm_cache_min_free_mb,
             )
         )
+
+        try:
+            from program.services.streaming.telemetry import (
+                playback_telemetry_collector,
+            )
+
+            playback_telemetry_collector.record_cache_limits(sizing, hot_sizing)
+        except Exception:
+            logger.debug("Cache limit telemetry unavailable at mount")
 
         di[VFSDatabase] = self.vfs_db = VFSDatabase(downloader=downloader)
 
@@ -3311,6 +3321,7 @@ class RivenVFS(pyfuse3.Operations):
                     title=Path(path).name,
                     provider=entry_info.provider,
                     parallel_prefetch_workers=stream.parallel_prefetch_workers,
+                    prefetch=getattr(stream, "adaptive_prefetch", None),
                 )
             except Exception:
                 pass

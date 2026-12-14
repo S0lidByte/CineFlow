@@ -340,7 +340,7 @@ class FilesystemModel(Observable):
             "Default /dev/shm/riven-cache is RAM-backed (tmpfs): large budgets can "
             "OOM-kill the process (bare 'Killed'). Prefer a disk path under your "
             "data volume for large warm caches. On tmpfs, effective size is limited by "
-            "tmpfs_cache_max_mb (default 1 GiB) and half of free shm."
+            "tmpfs_cache_max_mb (default 1 GiB), free space and memory headroom."
         ),
     )
     cache_hot_dir: Path | None = Field(
@@ -357,9 +357,9 @@ class FilesystemModel(Observable):
         default=10240,
         ge=0,
         description=(
-            "Maximum warm (or sole) cache size in MB (10 GiB default on disk). "
-            "When cache_dir is on tmpfs (/dev/shm), effective size is also limited by "
-            "tmpfs_cache_max_mb and half of free shm."
+            "Warm (or sole) cache budget in MiB (10 GiB default). Disk capacity "
+            "and free space or tmpfs safety limits can reduce it at mount. "
+            "See Streams for the effective limit."
         ),
     )
     tmpfs_cache_max_mb: int = Field(
@@ -367,10 +367,9 @@ class FilesystemModel(Observable):
         ge=0,
         le=32768,
         description=(
-            "Hard ceiling in MB when cache_dir or cache_hot_dir is on tmpfs/ramfs "
-            "(default 1024 = 1 GiB). Raise to e.g. 10240 for a ~10 GiB RAM hot cache, "
-            "and size Docker shm_size / mem_limit so mem_limit >= this budget + 2–4 GiB "
-            "headroom. Still clamped to half of reported free space on that mount."
+            "Ceiling in MiB for tmpfs (default 1024 = 1 GiB). At mount, the "
+            "backend also caps each tier at half the available tmpfs space and "
+            "the container memory limit minus 1536 MiB, when known."
         ),
     )
     cache_ttl_seconds: int = Field(
@@ -1372,10 +1371,10 @@ class StreamModel(Observable):
         default=1,
         ge=1,
         description=(
-            "Chunk size in MB for streaming downloads (1 MB default). "
-            "Prefer 6–8 MB for 4K / remux single-title, or 4–8 MB for multi-title "
+            "Chunk size in MiB for streaming downloads (1 MiB default). "
+            "Prefer 6–8 MiB for 4K / remux single-title, or 4–8 MiB for multi-title "
             "with a disk cache: the entire chunk must finish downloading before it "
-            "can be read. Very large values (e.g. 50–80 MB) hurt concurrent cold "
+            "can be read. Very large values (e.g. 50–80 MiB) hurt concurrent cold "
             "starts and amplify cache/FUSE stalls — use prefetch_chunks instead."
         ),
     )
@@ -1384,11 +1383,9 @@ class StreamModel(Observable):
         ge=0,
         le=64,
         description=(
-            "On sequential body playback, fetch this many uncached chunks ahead of "
-            "the playhead (default 12; 0 disables). Total read-ahead work is "
-            "prefetch_chunks × chunk_size_mb per stream (12 MB at the 1 MB × 12 "
-            "defaults). For higher-throughput playback, tune toward 96–128 MB. "
-            "Values above 256 MB are aggressive during resume/seek."
+            "Base read-ahead in chunks (default 12; 0 disables). Multiply by "
+            "chunk size in MiB for the base budget per stream. The adaptive "
+            "target shown in Streams can differ from this budget."
         ),
     )
     parallel_prefetch_workers: Literal[1, 2, 4] = Field(

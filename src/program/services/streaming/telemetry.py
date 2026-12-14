@@ -7,17 +7,22 @@ import posixpath
 import threading
 import time
 import uuid
+import weakref
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 from loguru import logger
 
 from program.contracts.telemetry import redact_sensitive_data
+from program.services.streaming.adaptive_prefetch import AdaptivePrefetchManager
+from program.services.streaming.cache_sizing import CacheSizeResolution
 from schemas.playback_telemetry import (
     AggregatePlaybackMetrics,
+    CacheTierLimit,
     PlaybackTelemetryEvent,
     PlaybackTelemetrySnapshot,
+    PrefetchWindow,
     StreamSessionMetric,
 )
 
@@ -53,6 +58,7 @@ class StreamSessionTracker:
         media_bitrate_kbps: int | None = None,
         *,
         parallel_prefetch_workers: int = 1,
+        prefetch: AdaptivePrefetchManager | None = None,
     ) -> None:
         self.stream_id = stream_id
         self.title = title
@@ -81,6 +87,12 @@ class StreamSessionTracker:
         self.speculative_bytes = 0
         self.speculative_failures = 0
         self.parallel_prefetch_workers = parallel_prefetch_workers
+        # Completed sessions can outlive a file handle in the telemetry ring.
+        self._prefetch = (
+            weakref.ref(prefetch)
+            if isinstance(prefetch, AdaptivePrefetchManager)
+            else None
+        )
         self.is_active = True
         self.cdn_url_refreshed = False
         self._lock = threading.Lock()
@@ -196,7 +208,8 @@ class StreamSessionTracker:
 
         # 3. Bitrate / Speed
         if throughput_mbps > 0.0:
-            speed_mbps = round(throughput_mbps * 8.0, 1)  # MB/s to Mbps
+            # The legacy *_mbps counters are MiB/s; the badge uses decimal Mbps.
+            speed_mbps = round(throughput_mbps * 8 * 1024**2 / 1_000_000, 1)
             parts.append(f"{speed_mbps} Mbps")
         elif self.media_bitrate_kbps and self.media_bitrate_kbps > 0:
             speed_mbps = round(self.media_bitrate_kbps / 1000.0, 1)
@@ -299,7 +312,7 @@ class StreamSessionTracker:
     def _compute_window_throughput_mbps_locked(
         self, window: collections.deque[tuple[float, int]], now_mono: float
     ) -> float:
-        """Calculate throughput in MB/s over a rolling window without re-locking."""
+        """Calculate throughput in MiB/s over a rolling window without re-locking."""
         self._prune_window_deque(window, now_mono)
         if not window:
             return 0.0
@@ -309,11 +322,11 @@ class StreamSessionTracker:
         return round(mb_transferred / time_span, 2)
 
     def _get_current_throughput_mbps_locked(self, now_mono: float) -> float:
-        """Calculate throughput in MB/s over rolling window without re-locking."""
+        """Calculate throughput in MiB/s over rolling window without re-locking."""
         return self._compute_window_throughput_mbps_locked(self._window, now_mono)
 
     def get_current_throughput_mbps(self) -> float:
-        """Calculate throughput in MB/s over rolling window."""
+        """Calculate throughput in MiB/s over rolling window."""
         now_mono = time.monotonic()
         with self._lock:
             return self._get_current_throughput_mbps_locked(now_mono)
@@ -331,6 +344,16 @@ class StreamSessionTracker:
                 self._upstream_window, now_mono
             )
             badge = self._format_session_badge_locked(throughput, cache_rate)
+            # Observe the existing target only. Never invoke the scheduler here.
+            manager = self._prefetch() if self._prefetch is not None else None
+            prefetch = None
+            if manager is not None:
+                base = manager.config.default_fallback_chunks
+                prefetch = PrefetchWindow(
+                    chunk_size_bytes=manager.config.chunk_size_bytes,
+                    configured_chunks=base,
+                    window_chunks=manager.last_calculated_window if base else 0,
+                )
             return StreamSessionMetric(
                 stream_id=self.stream_id,
                 media_item_id=self.media_item_id,
@@ -348,6 +371,7 @@ class StreamSessionTracker:
                 speculative_bytes=self.speculative_bytes,
                 speculative_failures=self.speculative_failures,
                 parallel_prefetch_workers=self.parallel_prefetch_workers,
+                prefetch=prefetch,
                 current_throughput_mbps=throughput,
                 upstream_throughput_mbps=upstream_throughput,
                 started_at=self.started_at,
@@ -386,6 +410,7 @@ class PlaybackTelemetryCollector:
             return
         self._lock = threading.Lock()
         self._sessions: dict[str, StreamSessionTracker] = {}
+        self._cache_limits: list[CacheTierLimit] = []
         self._plex_playbacks: dict[tuple[str, str, str], PlexPlaybackIdentity] = {}
         self._events: collections.deque[PlaybackTelemetryEvent] = collections.deque(
             maxlen=50
@@ -494,6 +519,28 @@ class PlaybackTelemetryCollector:
             self._prune_plex_playbacks_locked()
             return len(self._plex_playbacks)
 
+    def record_cache_limits(
+        self, warm: CacheSizeResolution, hot: CacheSizeResolution | None
+    ) -> None:
+        """Replace both tiers together on mount. Never query storage on refresh."""
+
+        def metric(
+            tier: Literal["warm", "hot"], size: CacheSizeResolution
+        ) -> CacheTierLimit:
+            return CacheTierLimit(
+                tier=tier,
+                is_tmpfs=size.is_tmpfs,
+                configured_bytes=size.configured_bytes,
+                effective_bytes=size.effective_max_bytes,
+                limited_by=size.limit_code,
+            )
+
+        limits = [metric("warm", warm)]
+        if hot is not None:
+            limits.append(metric("hot", hot))
+        with self._lock:
+            self._cache_limits = limits
+
     def register_stream_start(
         self,
         stream_id: str,
@@ -504,6 +551,7 @@ class PlaybackTelemetryCollector:
         provider: str | None = None,
         *,
         parallel_prefetch_workers: int = 1,
+        prefetch: AdaptivePrefetchManager | None = None,
     ) -> StreamSessionTracker:
         """Register commencement of a new media stream session."""
         with self._lock:
@@ -516,6 +564,7 @@ class PlaybackTelemetryCollector:
                 client_user_agent=client_user_agent,
                 provider=provider,
                 parallel_prefetch_workers=parallel_prefetch_workers,
+                prefetch=prefetch,
             )
             self._sessions[stream_id] = tracker
             self._add_event_locked(
@@ -837,6 +886,7 @@ class PlaybackTelemetryCollector:
                 )
 
             aggregate = AggregatePlaybackMetrics(
+                cache_limits=self._cache_limits,
                 active_streams_count=len(active_list),
                 total_streams_count=self._total_streams_count,
                 total_bytes_transferred=self._total_bytes_transferred,

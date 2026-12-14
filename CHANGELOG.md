@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Playback telemetry
+
+* Expose optional per-stream base and adaptive prefetch targets and last-mount cache budgets with clamp reasons. Existing throughput fields retain their MiB/s values; session badges convert to decimal Mbps. No streaming or eviction policy changes.
+
 ### Bug Fixes
 
 * **cache:** detect LRU eviction shortfall when unprotected candidates cannot satisfy the byte deficit so prefetch writes under physical pressure are refused, and short-circuit zero-target eviction scans before locking the index.

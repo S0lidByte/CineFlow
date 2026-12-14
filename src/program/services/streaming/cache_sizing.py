@@ -33,6 +33,7 @@ class CacheSizeResolution:
     is_tmpfs: bool
     clamped: bool
     reason: str | None = None
+    limit_code: str | None = None
 
 
 def is_tmpfs_path(path: Path) -> bool:
@@ -177,6 +178,7 @@ def resolve_cache_max_bytes(
 
     effective = configured_bytes
     reason: str | None = None
+    limit_code = None
 
     if on_tmpfs:
         # Evaluate candidate caps across:
@@ -207,16 +209,19 @@ def resolve_cache_max_bytes(
             effective = tmpfs_cap
             details: list[str] = []
             if limiting_factor == "configured tmpfs ceiling":
+                limit_code = "tmpfs_cap"
                 details.append(
                     f"filesystem.tmpfs_cache_max_mb ceiling={tmpfs_hard_cap_bytes // (1024 * 1024)} MB"
                 )
             elif (
                 limiting_factor == "cgroup memory headroom" and cgroup_limit is not None
             ):
+                limit_code = "memory_headroom"
                 details.append(
                     f"cgroup limit={cgroup_limit // (1024 * 1024)} MB - 1536 MB headroom = {cgroup_cap // (1024 * 1024) if cgroup_cap is not None else 0} MB"
                 )
             elif limiting_factor == "50% available tmpfs space":
+                limit_code = "tmpfs_free"
                 details.append(
                     f"free tmpfs space={free // (1024 * 1024)} MB (50% safety fraction = {free_fraction_cap // (1024 * 1024) if free_fraction_cap is not None else 0} MB)"
                 )
@@ -244,6 +249,7 @@ def resolve_cache_max_bytes(
         )
         if configured_bytes > disk_cap:
             effective = disk_cap
+            limit_code = "disk_total" if disk_cap < headroom_cap else "disk_free"
             if existing > 0:
                 reason = (
                     f"cache_max_size_mb clamped to {effective // (1024 * 1024)} MB "
@@ -264,4 +270,5 @@ def resolve_cache_max_bytes(
         is_tmpfs=on_tmpfs,
         clamped=effective != configured_bytes,
         reason=reason,
+        limit_code=limit_code,
     )
