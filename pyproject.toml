@@ -39,7 +39,7 @@ dependencies = [
     "plexapi>=4.18.3,<5",
     "pyfuse3>=3.4.0,<4; sys_platform == 'linux'",
     "babel>=2.18.0,<3",
-    "httpx[http2,socks]>=0.28.1,<0.29",
+    "httpx[http2,socks]>=0.29.0,<0.30",
     "starlette>=1.10.0,<2",
     "rank-torrent-name>=1.11.1,<2",
     "parsett>=1.8.5,<2",
