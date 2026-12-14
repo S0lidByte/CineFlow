@@ -30,6 +30,13 @@
 
 * **stream:** time a bounded provider read by item ID without exposing the saved link or refreshing it, honoring forced environment DSN overrides when no settings file exists.
 
+## [1.53.0](https://github.com/S0lidByte/CineFlow/compare/v1.52.17...v1.53.0) (2026-12-14)
+
+
+### Features
+
+* **telemetry:** expose effective playback budgets ([bce9fae](https://github.com/S0lidByte/CineFlow/commit/bce9fae2cd483891feffa7850fd19927244dcdf2))
+
 ## [1.52.17](https://github.com/S0lidByte/CineFlow/compare/v1.52.16...v1.52.17) (2026-12-06)
 
 
